@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import csv
+from datetime import datetime
+from pathlib import Path
+
+
+def write_xlsx(path: Path, sheets: dict, log=None) -> Path | None:
+    """Write {sheet_name: (headers, rows)} to xlsx, returns path or None."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        if log:
+            log("openpyxl not installed - xlsx skipped.  pip install openpyxl")
+        return None
+
+    wb = Workbook()
+    first = True
+    for name, (headers, rows) in sheets.items():
+        ws = wb.active if first else wb.create_sheet()
+        ws.title = name[:31]
+        first = False
+        ws.append(list(headers))
+        for cell in ws[1]:
+            cell.font = Font(bold=True)
+        for row in rows:
+            ws.append(list(row))
+        for col_idx, header in enumerate(headers, start=1):
+            width = len(str(header))
+            for row in rows:
+                if col_idx - 1 < len(row):
+                    width = max(width, len(str(row[col_idx - 1])))
+            ws.column_dimensions[get_column_letter(col_idx)].width = min(40, width + 3)
+
+    try:
+        wb.save(path)
+        return path
+    except PermissionError:
+        alt = path.with_name(
+            f"{path.stem}_{datetime.now():%Y%m%d_%H%M%S}{path.suffix}"
+        )
+        wb.save(alt)
+        if log:
+            log(f"'{path.name}' locked - saved as '{alt.name}'")
+        return alt
+
+
+def write_detections_table(
+    out_dir: Path, stem: str, detections: list, log=None
+) -> Path | None:
+    if not detections:
+        return None
+    headers = list(detections[0].keys())
+    rows = [[d.get(h, "") for h in headers] for d in detections]
+    xlsx_path = write_xlsx(
+        out_dir / f"{stem}_detections.xlsx",
+        {"Detections": (headers, rows)},
+        log=log,
+    )
+    if xlsx_path is not None:
+        return xlsx_path
+    csv_path = out_dir / f"{stem}_detections.csv"
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=headers)
+        writer.writeheader()
+        writer.writerows(detections)
+    return csv_path
+
+
+def write_batch_xlsx(output_dir: str, results, params, log) -> Path | None:
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    main_headers = [
+        "Image ID/Name", "Img_w", "Img_h", "Img_area",
+        "Sum of Defected Areas (px)", "Optical Density",
+    ]
+    main_rows = []
+    for r in results:
+        if r.error:
+            main_rows.append([r.image_name, "", "", "", "", ""])
+        else:
+            main_rows.append([
+                r.image_name, r.image_w, r.image_h,
+                r.image_w * r.image_h, r.sum_area_px, r.optical_density,
+            ])
+
+    um = params.um_per_pixel
+    detail_headers = [
+        "Image ID/Name", "Img_w", "Img_h", "Img_area",
+        "Defect Count", "Sum of Defected Areas (px)",
+    ]
+    if um > 0:
+        detail_headers.append("Sum of Defected Areas (µm²)")
+    detail_headers += [
+        "Optical Density", "Optical Density (%)",
+        "Mean Circularity", "Mean SAM2 Score", "Device", "Processing Scale",
+        "Params", "Status",
+    ]
+
+    detail_rows = []
+    for r in results:
+        if r.error:
+            row = (
+                [r.image_name]
+                + [""] * (len(detail_headers) - 2)
+                + [f"ERROR: {r.error}"]
+            )
+        else:
+            circs = [d.get("circularity", 0.0) for d in r.detections]
+            mean_circ = float(sum(circs) / len(circs)) if circs else 0.0
+            row = [
+                r.image_name, r.image_w, r.image_h, r.image_w * r.image_h,
+                len(r.detections), r.sum_area_px,
+            ]
+            if um > 0:
+                row.append(r.sum_area_px * um * um)
+            row += [
+                r.optical_density, r.density_pct,
+                mean_circ, r.mean_sam2_score, r.device, r.proc_scale,
+                r.params_note or "global", "OK",
+            ]
+        detail_rows.append(row)
+
+    # Every pore of every image (incl. circularity) in one sheet
+    det_keys: list = []
+    for r in results:
+        for d in r.detections:
+            for k in d:
+                if k not in det_keys:
+                    det_keys.append(k)
+    pore_headers = ["Image ID/Name"] + det_keys
+    pore_rows = [
+        [r.image_name] + [d.get(k, "") for k in det_keys]
+        for r in results if not r.error
+        for d in r.detections
+    ]
+
+    path = write_xlsx(
+        out_dir / "batch_results.xlsx",
+        {
+            "Results": (main_headers, main_rows),
+            "Details": (detail_headers, detail_rows),
+            "All Detections": (pore_headers, pore_rows),
+        },
+        log=log,
+    )
+    if path is None:
+        log("ERROR: batch_results.xlsx failed - pip install openpyxl")
+    return path
