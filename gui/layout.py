@@ -64,10 +64,15 @@ class ScrollableFrame(ttk.Frame):
         self.vsb.set(first, last)
 
     def _on_wheel(self, event):
-        w = self.winfo_containing(event.x_root, event.y_root)
-        if w is None or not self._vsb_shown:
+        if not self._vsb_shown:
             return
-        if not str(w).startswith(str(self)) or w.winfo_class() in _NO_SIDEBAR_WHEEL:
+        # Work with the Tk path string: winfo_containing() raises KeyError for
+        # Tcl-only windows such as Tk's built-in file dialog.
+        path = str(self.tk.call("winfo", "containing",
+                                event.x_root, event.y_root))
+        if not path.startswith(str(self)):
+            return
+        if self.tk.call("winfo", "class", path) in _NO_SIDEBAR_WHEEL:
             return
         self.canvas.yview_scroll(-wheel_steps(event) * 3, "units")
 
