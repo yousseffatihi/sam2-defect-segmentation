@@ -334,8 +334,14 @@ class MorphologyTab(ttk.Frame):
             FigureCanvasTkAgg, NavigationToolbar2Tk,
         )
         if self._canvas is not None:
-            self._canvas.get_tk_widget().destroy()
+            # tear the old figure down here, on the UI thread (its Tk images
+            # and variables must not be garbage-collected in a worker thread)
+            self._fig.clear()            # while its toolbar still exists
             self._toolbar.destroy()
+            self._canvas.get_tk_widget().destroy()
+            self._canvas = self._toolbar = self._fig = None
+            import gc
+            gc.collect()
         self._placeholder.pack_forget()
         self._fig = fig
         self._canvas = FigureCanvasTkAgg(fig, master=self.fig_frame)

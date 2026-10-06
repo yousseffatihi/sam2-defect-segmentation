@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import gc
 import json
 import queue
 import threading
@@ -110,6 +111,15 @@ class App(ProjectMixin, tk.Tk):
         self._schedule_autosave()
         self.after(100, self._poll_queue)
         self.after(400, self._check_recovery)
+
+        # Tk objects (images, variables) may only be destroyed on this thread.
+        # Python's cyclic GC can otherwise run inside a worker thread (SAM2,
+        # morphology...) and finalise Tk garbage there, which crashes Tcl/Tk
+        # (segfault, no traceback).  So automatic GC is off and the UI thread
+        # collects on a timer instead.
+        gc.disable()
+        self._gc_ticks = 0
+        self.after(1000, self._gc_tick)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         threading.Thread(target=self._detect_devices_bg, daemon=True).start()
@@ -1862,8 +1872,8 @@ class App(ProjectMixin, tk.Tk):
                     self._on_run_done(*payload)
                     self._set_busy(False)
                 elif kind == "morph_done":
-                    self.morph_tab.on_done(*payload)
                     self._set_busy(False)
+                    self.morph_tab.on_done(*payload)
                 elif kind == "morph_error":
                     self._set_busy(False)
                     self.var_status.set("Pore morphology: see message")
@@ -1886,6 +1896,11 @@ class App(ProjectMixin, tk.Tk):
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
+
+    def _gc_tick(self):
+        self._gc_ticks += 1
+        gc.collect(2 if self._gc_ticks % 60 == 0 else 0)
+        self.after(1000, self._gc_tick)
 
     def _apply_detected_devices(self, devices: dict):
         keys = [k for k in DEVICE_PRIORITY if k in devices]

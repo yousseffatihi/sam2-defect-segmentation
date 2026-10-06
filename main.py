@@ -5,6 +5,7 @@ Run from the project root inside your sam2 conda environment:
     python main.py
 """
 
+import faulthandler
 import sys
 import traceback
 from pathlib import Path
@@ -14,6 +15,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 
 def _run():
+    # A crash inside native code (Tk, PyTorch, CUDA) kills the process without
+    # a Python traceback; faulthandler still records where it happened.
+    crash_file = open(Path.home() / ".sam2_defect_gui_crash.log", "a")
+    faulthandler.enable(file=crash_file, all_threads=True)
     from gui.app import App
     App().mainloop()
 
