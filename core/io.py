@@ -71,6 +71,21 @@ def write_detections_table(
     return csv_path
 
 
+def _circularity_stats(detections) -> list:
+    """[min, max, median, mean, std] of circularity; std is the sample std
+    (ddof=1).  An image without pores gets 0 for all, as Mean Circularity
+    always did; std needs at least 2 pores and is blank otherwise."""
+    circs = sorted(float(d.get("circularity", 0.0)) for d in detections)
+    n = len(circs)
+    if n == 0:
+        return [0.0, 0.0, 0.0, 0.0, ""]
+    mean = sum(circs) / n
+    mid = n // 2
+    median = circs[mid] if n % 2 else (circs[mid - 1] + circs[mid]) / 2
+    std = (sum((c - mean) ** 2 for c in circs) / (n - 1)) ** 0.5 if n > 1 else ""
+    return [circs[0], circs[-1], median, mean, std]
+
+
 def write_batch_xlsx(output_dir: str, results, params, log,
                      metadata: dict | None = None) -> Path | None:
     """`metadata` maps image path -> {column header: value}; those columns
@@ -112,7 +127,9 @@ def write_batch_xlsx(output_dir: str, results, params, log,
         detail_headers.append("Sum of Defected Areas (µm²)")
     detail_headers += [
         "Optical Density", "Optical Density (%)",
-        "Mean Circularity", "Mean SAM2 Score", "Device", "Processing Scale",
+        "Min Circularity", "Max Circularity", "Median Circularity",
+        "Mean Circularity", "Std Circularity",
+        "Mean SAM2 Score", "Device", "Processing Scale",
         "Params", "Status",
     ]
 
@@ -125,8 +142,7 @@ def write_batch_xlsx(output_dir: str, results, params, log,
                 + [f"ERROR: {r.error}"]
             )
         else:
-            circs = [d.get("circularity", 0.0) for d in r.detections]
-            mean_circ = float(sum(circs) / len(circs)) if circs else 0.0
+            circ_stats = _circularity_stats(r.detections)
             row = [
                 r.image_name, *meta_cells(r), r.image_w, r.image_h,
                 r.image_w * r.image_h, len(r.detections), r.sum_area_px,
@@ -135,7 +151,7 @@ def write_batch_xlsx(output_dir: str, results, params, log,
                 row.append(r.sum_area_px * um * um)
             row += [
                 r.optical_density, r.density_pct,
-                mean_circ, r.mean_sam2_score, r.device, r.proc_scale,
+                *circ_stats, r.mean_sam2_score, r.device, r.proc_scale,
                 r.params_note or "global", "OK",
             ]
         detail_rows.append(row)

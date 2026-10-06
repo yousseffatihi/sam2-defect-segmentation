@@ -250,36 +250,87 @@ def release_arrays(res: PipelineResult) -> bool:
     return True
 
 
-def restore_arrays(res: PipelineResult, mask: np.ndarray | None = None) -> bool:
-    """Reload arrays dropped by release_arrays() (or never loaded, for a result
-    read from a project file).  The SAM2 mask comes from the saved outputs on
-    disk, or from `mask` when those are unavailable.  Returns False if
-    impossible."""
+def _match_detections(mask: np.ndarray, detections: list):
+    """Match stored detections to the connected components of `mask` by
+    (area, centroid).  Returns (label image, detections with '_lid', number
+    of detections that have no matching component)."""
+    _, label_img, stats, centroids = cv2.connectedComponentsWithStats(
+        (mask > 0).astype(np.uint8), 8
+    )
+    lid_by_key = {
+        (int(stats[lid, cv2.CC_STAT_AREA]),
+         float(centroids[lid][0]), float(centroids[lid][1])): lid
+        for lid in range(1, len(stats))
+    }
+    dets, missing = [], 0
+    for d in detections:
+        lid = lid_by_key.get((d["area_px"], d["center_x_px"], d["center_y_px"]), 0)
+        missing += lid == 0
+        dets.append({**d, "_lid": lid})
+    return label_img, dets, missing
+
+
+def restore_arrays(res: PipelineResult,
+                   mask: np.ndarray | None = None) -> tuple[bool, str]:
+    """Reload the arrays dropped by release_arrays() (or never loaded, for a
+    result read from a project file).  Returns (ok, reason if not ok).
+
+    The mask must reproduce the result's stored measurements exactly (every
+    detection's area + centroid), otherwise it belongs to another image or
+    run and is refused.  `mask` (the project's snapshot) is tried before the
+    output files on disk, which a later run may have overwritten.  Disk
+    images (candidate mask / boxes / overlay) are only used when the disk
+    mask is identical to the verified one.
+    """
     if res.image_rgb is not None:
-        return True
-    if not Path(res.image_path).exists():
-        return False
+        return True, ""
+    img_path = Path(res.image_path)
+    if not img_path.exists():
+        return False, f"image file not found:\n{img_path}"
+    with Image.open(img_path) as im:
+        w, h = im.size
+    if res.image_w and res.image_h and (w, h) != (res.image_w, res.image_h):
+        return False, (f"{img_path.name} is {w} x {h} px but this result was "
+                       f"measured on a {res.image_w} x {res.image_h} px image - "
+                       "it is not the same image.")
 
     out_dir = Path(res.saved_files[0]).parent if res.saved_files else None
-    stem = Path(res.image_path).stem
-    mask_path = out_dir / f"{stem}_sam2_mask.png" if out_dir else None
-    if mask_path is not None and mask_path.exists():
-        mask = np.array(Image.open(mask_path).convert("L"))
-    elif mask is None:
-        return False
+    stem = img_path.stem
+    disk_mask = None
+    if out_dir is not None and (out_dir / f"{stem}_sam2_mask.png").exists():
+        disk_mask = np.array(Image.open(out_dir / f"{stem}_sam2_mask.png").convert("L"))
 
-    res.image_rgb = np.array(Image.open(res.image_path).convert("RGB"))
-    res.combined_mask = mask
+    chosen = None
+    for m in (mask, disk_mask):
+        if m is None or m.shape != (h, w):
+            continue
+        label_img, dets, missing = _match_detections(m, res.detections)
+        if missing == 0:
+            chosen = (m, label_img, dets)
+            break
+    if chosen is None:
+        if mask is None and disk_mask is None:
+            return False, "no saved mask for this result (outputs were not saved)."
+        return False, ("the saved mask does not match this result's measurements - "
+                       "the output files were probably overwritten by another "
+                       "run. Re-run this image.")
+    m, label_img, dets = chosen
+
+    disk_ok = disk_mask is not None and np.array_equal(disk_mask > 0, m > 0)
+    res.image_rgb = np.array(Image.open(img_path).convert("RGB"))
+    res.combined_mask = m
     for name, suffix in (
         ("candidate_mask", "_opencv_candidate_mask.png"),
         ("boxes_preview", "_candidate_boxes.png"),
         ("overlay", "_sam2_overlay.png"),
     ):
-        p = out_dir / f"{stem}{suffix}" if out_dir else None
-        setattr(res, name, np.array(Image.open(p))
-                if p is not None and p.exists() else None)
+        p = out_dir / f"{stem}{suffix}" if disk_ok else None
+        arr = np.array(Image.open(p)) if p is not None and p.exists() else None
+        if arr is not None and arr.shape[:2] != (h, w):
+            arr = None
+        setattr(res, name, arr)
     if res.overlay is None:
-        res.overlay = render_overlay(res.image_rgb, mask)
+        res.overlay = render_overlay(res.image_rgb, m)
     if res.boxes_preview is None and res.boxes is not None and len(res.boxes):
         preview = res.image_rgb.copy()
         thickness = max(2, int(round(2 / (res.proc_scale or 1.0))))
@@ -287,21 +338,5 @@ def restore_arrays(res: PipelineResult, mask: np.ndarray | None = None) -> bool:
             x1, y1, x2, y2 = box.astype(int)
             cv2.rectangle(preview, (x1, y1), (x2, y2), (0, 255, 0), thickness)
         res.boxes_preview = preview
-
-    # Detections no longer carry their label id, so match them back to the
-    # connected components of the (lossless) saved mask by area + centroid.
-    _, label_img, stats, centroids = cv2.connectedComponentsWithStats(
-        res.combined_mask, 8
-    )
-    lid_by_key = {
-        (int(stats[lid, cv2.CC_STAT_AREA]),
-         float(centroids[lid][0]), float(centroids[lid][1])): lid
-        for lid in range(1, len(stats))
-    }
-    dets = [
-        {**d, "_lid": lid_by_key.get(
-            (d["area_px"], d["center_x_px"], d["center_y_px"]), 0)}
-        for d in res.detections
-    ]
     res.circularity_overlay = render_circularity_map(res.image_rgb, label_img, dets)
-    return True
+    return True, ""

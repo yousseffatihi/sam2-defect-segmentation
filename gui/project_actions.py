@@ -115,6 +115,9 @@ class ProjectMixin:
         data = {
             "settings": self._work_settings(),
             "paths": {p: relative_to(p, base) for p in sorted(paths)},
+            # file sizes identify images when relinking moved files
+            "file_sizes": {p: Path(p).stat().st_size for p in sorted(paths)
+                           if Path(p).is_file()},
             "queue": queue,
             "per_image_params": self._per_image_params,
             "meta_fields": self.meta_fields,
@@ -306,9 +309,23 @@ class ProjectMixin:
     # Loading
     # ------------------------------------------------------------------
     def _resolve_paths(self, data: dict, base: Path) -> dict:
-        mapping = {p: resolve_image_path(p, rel, base)
-                   for p, rel in data.get("paths", {}).items()}
-        missing = [p for p, q in mapping.items() if not Path(q).exists()]
+        sizes = data.get("file_sizes", {})
+
+        def same_file(old, cand) -> bool:
+            """Sizes match (or the project predates size recording)."""
+            return old not in sizes or Path(cand).stat().st_size == sizes[old]
+
+        mapping = {}
+        for p, rel in data.get("paths", {}).items():
+            q = resolve_image_path(p, rel, base)
+            mapping[p] = q if Path(q).exists() and same_file(p, q) else p
+        missing = [p for p, q in mapping.items()
+                   if not Path(q).exists() or not same_file(p, q)]
+        changed = [p for p in missing if Path(p).exists()]
+        if changed:
+            self._log("WARNING: these images changed on disk since the project "
+                      "was saved (different file size):\n  "
+                      + "\n  ".join(changed))
         if missing and messagebox.askyesno(
             APP_TITLE,
             f"{len(missing)} of {len(mapping)} image(s) of this project were "
@@ -317,16 +334,26 @@ class ProjectMixin:
         ):
             d = filedialog.askdirectory(title="Folder containing the project images")
             if d:
-                by_name: dict[str, str] = {}
+                by_name: dict[str, list] = {}
                 for f in Path(d).rglob("*"):
                     if f.suffix.lower() in IMAGE_EXTENSIONS:
-                        by_name.setdefault(f.name, str(f))
-                found = 0
+                        by_name.setdefault(f.name, []).append(str(f))
+                found, ambiguous = 0, []
                 for p in missing:
-                    if Path(p).name in by_name:
-                        mapping[p] = by_name[Path(p).name]
+                    cands = [c for c in by_name.get(Path(p).name, [])
+                             if same_file(p, c)]
+                    if len(cands) == 1:
+                        mapping[p] = cands[0]
                         found += 1
+                    elif len(cands) > 1:
+                        # never guess between same-named files
+                        ambiguous.append(Path(p).name)
                 self._log(f"Relinked {found} of {len(missing)} missing image(s).")
+                if ambiguous:
+                    msg = ("Not relinked - several different files have the same "
+                           "name and size:\n" + ", ".join(ambiguous))
+                    self._log(msg)
+                    messagebox.showwarning(APP_TITLE, msg)
         return mapping
 
     def _load_project_data(self, data: dict, members: dict, base: Path):
@@ -358,7 +385,7 @@ class ProjectMixin:
 
             for q in data.get("queue", []):
                 p = m(q["path"])
-                self._add_paths_to_queue([p], log=False)
+                self._add_paths_to_queue([p], log=False, check_dupes=False)
                 status = q.get("status", "pending")
                 if status.startswith("Done") or "error" in status.lower():
                     self._set_queue_status(p, status)
@@ -399,7 +426,7 @@ class ProjectMixin:
                 res.boxes = np.asarray(edit["boxes"], np.float32).reshape(-1, 4)
             from PIL import Image
             res.image_rgb = np.array(Image.open(path).convert("RGB"))
-        elif not self._restore_result(res):
+        elif not self._restore_result(res)[0]:
             return
         self._show_result(res, switch_tab=False)
         if edit.get("dirty") and edit.get("mask") in members:
@@ -412,10 +439,10 @@ class ProjectMixin:
         self._update_points_info()
         self.canvas_overlay._redraw()
 
-    def _restore_result(self, res: PipelineResult) -> bool:
-        """restore_arrays() with the project's embedded mask as fallback."""
+    def _restore_result(self, res: PipelineResult) -> tuple[bool, str]:
+        """restore_arrays() using the project's mask snapshot first."""
         if res.image_rgb is not None:
-            return True
+            return True, ""
         png = self._project_masks.get(res.image_path)
         return restore_arrays(res, png_to_mask(png) if png else None)
 

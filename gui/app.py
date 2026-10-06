@@ -1,6 +1,7 @@
 """Main application window."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import queue
 import threading
@@ -36,6 +37,7 @@ from gui.brush import paint_stroke
 from gui.canvas import EditCanvas, ImageCanvas
 from gui.layout import CollapsibleSection, ScrollableFrame, Tooltip
 from gui.metadata_panel import MetadataPanel
+from gui.morphology_tab import MorphologyTab
 from gui.project_actions import ProjectMixin
 from gui.theme import C, MONO_FONT, UI_FONT, setup_theme
 from gui.toolbox import TOOL_HINTS, TOOL_SHORTCUTS, OptionsBar, Toolbox
@@ -86,6 +88,12 @@ class App(ProjectMixin, tk.Tk):
         self._edit_dirty = False
         self._undo_stack: list = []
         self._edit_rng = np.random.default_rng(0)
+        # Every edit session gets a new token.  Background jobs (SAM2 points,
+        # ROI scan, near-misses, apply) carry the token of the session that
+        # started them, and their result is dropped if the session changed -
+        # so a result can never land on a different image.
+        self._edit_token = 0
+        self._syncing_selection = False
 
         self._init_project_state()
         self._build_vars()
@@ -636,6 +644,10 @@ class App(ProjectMixin, tk.Tk):
         self.tabs.add(tab_20x, text="20x Analysis")
         self._build_20x_tab(tab_20x)
 
+        # Batch-level pore morphology (K-means / GMM classes + statistics)
+        self.morph_tab = MorphologyTab(self.tabs, self)
+        self.tabs.add(self.morph_tab, text="Pore Morphology")
+
     def _build_20x_tab(self, parent):
         """Circularity overlay canvas + distance measurement strip."""
         self.canvas_20x = AnalysisCanvas(parent, self)
@@ -761,13 +773,24 @@ class App(ProjectMixin, tk.Tk):
             if self.queue_tree.item(item, "tags")
         ]
 
-    def _add_paths_to_queue(self, paths, log=True):
+    def _add_paths_to_queue(self, paths, log=True, check_dupes=True):
         existing = set(self._queue_paths())
-        added = 0
+        stems = {Path(q).stem.lower(): q for q in existing}
+        added, refused = 0, []
         for p in paths:
             p = str(Path(p))
             if p in existing:
                 continue
+            other = stems.get(Path(p).stem.lower())
+            if other is not None:
+                # Outputs go to <output>/<file name>/, so two images with the
+                # same name would overwrite each other's masks and results.
+                if check_dupes:
+                    refused.append(f"{p}\n    (same name as {other})")
+                    continue
+                self._log(f"WARNING: {Path(p).name} and {other} share a file "
+                          "name - their output folders collide.")
+            stems[Path(p).stem.lower()] = p
             self.queue_tree.insert(
                 "", "end", text=Path(p).name,
                 values=self._queue_values(p, "pending"), tags=(p,),
@@ -779,6 +802,14 @@ class App(ProjectMixin, tk.Tk):
             if log:
                 self._log(f"Added {added} image(s) "
                           f"({len(self.queue_tree.get_children())} total)")
+        if refused:
+            msg = (f"{len(refused)} image(s) were NOT added because an image with "
+                   "the same file name is already in the queue. Their outputs "
+                   "would overwrite each other. Rename them or use a separate "
+                   "project:\n\n" + "\n".join(refused[:8])
+                   + ("\n..." if len(refused) > 8 else ""))
+            self._log(msg)
+            messagebox.showwarning(APP_TITLE, msg)
         self._update_run_button()
 
     def _add_images(self):
@@ -859,21 +890,110 @@ class App(ProjectMixin, tk.Tk):
 
     def _on_queue_select(self, _event):
         self._refresh_metadata_targets()
+        if self._syncing_selection:
+            return
         path = self._selected_queue_path()
         if path is None:
+            return
+        if not self._confirm_leave_edits(path):
+            # keep the queue highlight on the image that is actually shown
+            self._select_queue_row(self._edit_result.image_path)
             return
         override = self._per_image_params.get(path)
         if override:
             self._apply_override_to_panel(override)
             self._log(f"Loaded custom params for {Path(path).name}")
-        res = self._results_by_path.get(path)
-        if res is not None and self._restore_result(res):
-            self._show_result(res, switch_tab=False, from_user=True)
-            self._release_inactive_results(path)
+        self._display_path(path)
 
-    def _release_inactive_results(self, shown_path: str):
+    def _confirm_leave_edits(self, target_path) -> bool:
+        """Ask before unsaved edits on another image are discarded."""
+        if (not self._edit_dirty or not self._edit_active()
+                or self._edit_result.image_path == target_path):
+            return True
+        return messagebox.askyesno(
+            APP_TITLE,
+            f"You have unsaved edits on "
+            f"{Path(self._edit_result.image_path).name}.\n\n"
+            f"Discard them and open {Path(target_path).name}?",
+        )
+
+    def _select_queue_row(self, path):
+        """Highlight `path` in the queue without re-triggering a display."""
+        item = self._queue_item_for_path(path) if path else None
+        self._syncing_selection = True
+        if item:
+            self.queue_tree.selection_set(item)
+            self.queue_tree.see(item)
+        else:
+            self.queue_tree.selection_set(())
+        self.after_idle(self._end_selection_sync)
+
+    def _end_selection_sync(self):
+        self._syncing_selection = False
+        self._refresh_metadata_targets()
+
+    def _display_path(self, path):
+        """Show `path` in every tab: its result, or the plain image with a
+        clear 'not processed / cannot be shown' message - never a previous
+        image's data."""
+        res = self._results_by_path.get(path)
+        why = None
+        if res is not None and not res.error:
+            ok, why = self._restore_result(res)
+            if ok:
+                self._show_result(res, switch_tab=False, keep_edits=True)
+                self._release_inactive_results(path)
+                return
+            self._log(f"Cannot show the result of {Path(path).name}: {why}")
+        elif res is not None:
+            why = f"processing failed: {res.error}"
+        self._show_unprocessed(path, why)
+        self._release_inactive_results(path)
+
+    def _end_edit_session(self):
+        self._edit_token += 1
+        self._edit_result = None
+        self._edit_mask = None
+        self._edit_pos, self._edit_neg = [], []
+        self._edit_dirty = False
+        self._undo_stack.clear()
+        self.var_edit_info.set("")
+        self._update_points_info()
+        self.var_tool.set("pan")
+        self.canvas_overlay.mask = None
+        self.canvas_overlay.near_miss_mask = None
+
+    def _clear_result_views(self):
+        for cv in (self.canvas_original, self.canvas_candidates,
+                   self.canvas_boxes, self.canvas_mask, self.canvas_overlay):
+            cv.set_image(None)
+        self.canvas_20x.set_analysis(None, [])
+        self._clear_20x_selection()
+        self.var_circ_stats.set("No result for this image")
+        self.tree.delete(*self.tree.get_children())
+        self.var_det_title.set("DETECTIONS")
+
+    def _show_unprocessed(self, path, why=None):
+        self._end_edit_session()
+        self._clear_result_views()
+        name = Path(path).name
+        if Path(path).exists():
+            try:
+                self.canvas_original.set_image(
+                    np.array(Image.open(path).convert("RGB")))
+            except Exception as e:  # noqa: BLE001
+                why = why or f"cannot read image: {e}"
+        else:
+            why = why or "image file not found"
+        self.tabs.select(self.canvas_original)
+        self.var_summary.set(
+            f"Image: {name}\n"
+            + (f"NO RESULT SHOWN - {why}" if why else
+               "Not processed yet - run the batch to analyse it."))
+
+    def _release_inactive_results(self, shown_path: str | None):
         """Free the full-size arrays of results that are neither displayed nor
-        being edited (they are reloaded from disk when reopened)."""
+        being edited (they are reloaded and re-verified when reopened)."""
         for path, res in self._results_by_path.items():
             if path != shown_path and res is not self._edit_result:
                 release_arrays(res)
@@ -1048,6 +1168,7 @@ class App(ProjectMixin, tk.Tk):
             self.tabs.select(self.canvas_overlay)
 
     def _begin_edit_session(self, res: PipelineResult):
+        self._edit_token += 1
         self._edit_result = res
         h, w = res.image_rgb.shape[:2]
         self._edit_mask = (
@@ -1061,6 +1182,18 @@ class App(ProjectMixin, tk.Tk):
         self.var_edit_info.set("")
         self._update_points_info()
         self.canvas_overlay.set_content(res.image_rgb, self._edit_mask)
+
+    def _job_tag(self) -> tuple:
+        """Identity of the current edit session, attached to background jobs."""
+        return self._edit_token, self._edit_result.image_path
+
+    def _job_still_current(self, tag, what: str) -> bool:
+        if self._edit_active() and self._job_tag() == tag:
+            return True
+        self._log(f"{what} for {Path(tag[1]).name} was DISCARDED: the image "
+                  "shown changed while it was running. Run it again on that image.")
+        self.var_status.set(f"{what} discarded (image changed)")
+        return False
 
     def _update_points_info(self):
         n_pos, n_neg = len(self._edit_pos), len(self._edit_neg)
@@ -1134,7 +1267,7 @@ class App(ProjectMixin, tk.Tk):
         self._set_busy(True)
         self._worker = threading.Thread(
             target=self._worker_scan_roi,
-            args=(eff, res.image_rgb.copy(), roi, sensitivity),
+            args=(eff, res.image_rgb.copy(), roi, sensitivity, self._job_tag()),
             daemon=True,
         )
         self._worker.start()
@@ -1168,7 +1301,7 @@ class App(ProjectMixin, tk.Tk):
         self._set_busy(True)
         self._worker = threading.Thread(
             target=self._worker_near_miss,
-            args=(eff, res.image_rgb.copy()),
+            args=(eff, res.image_rgb.copy(), self._job_tag()),
             daemon=True,
         )
         self._worker.start()
@@ -1194,7 +1327,7 @@ class App(ProjectMixin, tk.Tk):
         self._set_busy(True)
         self._worker = threading.Thread(
             target=self._worker_sam2_points,
-            args=(eff, res.image_rgb.copy(), pos, neg),
+            args=(eff, res.image_rgb.copy(), pos, neg, self._job_tag()),
             daemon=True,
         )
         self._worker.start()
@@ -1224,9 +1357,10 @@ class App(ProjectMixin, tk.Tk):
         self._set_busy(True)
         self._worker = threading.Thread(
             target=self._worker_apply_manual,
-            args=(eff, res, self._edit_mask.copy(), note,
+            args=(eff, dataclasses.replace(res), self._edit_mask.copy(), note,
                   in_queue, self._queue_paths(), dict(self._results_by_path),
-                  self._metadata_columns(self._queue_paths() or [res.image_path])),
+                  self._metadata_columns(self._queue_paths() or [res.image_path]),
+                  self._job_tag()),
             daemon=True,
         )
         self._worker.start()
@@ -1383,6 +1517,8 @@ class App(ProjectMixin, tk.Tk):
             if not image_path or not Path(image_path).exists():
                 messagebox.showerror(APP_TITLE, "Please select a valid input image.")
                 return
+        if not self._confirm_leave_edits(image_path):
+            return
         self._save_settings()
         params = self._collect_params()
         self._set_busy(True)
@@ -1503,7 +1639,7 @@ class App(ProjectMixin, tk.Tk):
         except Exception:
             self._msg_queue.put(("error", traceback.format_exc()))
 
-    def _worker_sam2_points(self, params, image_rgb, pos, neg):
+    def _worker_sam2_points(self, params, image_rgb, pos, neg, tag):
         try:
             engine = self._get_or_load_engine(params)
             h, w = image_rgb.shape[:2]
@@ -1525,11 +1661,11 @@ class App(ProjectMixin, tk.Tk):
                 merged = cv2.resize(merged, (w, h), interpolation=cv2.INTER_NEAREST)
             mean_score = float(np.mean(scores)) if scores else 0.0
             self._progress_ts(100, "Points done")
-            self._msg_queue.put(("points_done", (merged, mean_score, len(pos))))
+            self._msg_queue.put(("points_done", (merged, mean_score, len(pos), tag)))
         except Exception:
             self._msg_queue.put(("error", traceback.format_exc()))
 
-    def _worker_scan_roi(self, params, image_rgb, roi, sensitivity):
+    def _worker_scan_roi(self, params, image_rgb, roi, sensitivity, tag):
         try:
             h, w = image_rgb.shape[:2]
             scale = 1.0
@@ -1551,7 +1687,7 @@ class App(ProjectMixin, tk.Tk):
                 self._log_ts("No candidates found in selected ROI.")
                 self._progress_ts(100, "ROI scan: nothing found")
                 self._msg_queue.put(
-                    ("roi_scan_done", (np.zeros((h, w), dtype=np.uint8), 0.0, 0))
+                    ("roi_scan_done", (np.zeros((h, w), dtype=np.uint8), 0.0, 0, tag))
                 )
                 return
             self._log_ts(f"ROI scan: {len(boxes)} candidate(s) found")
@@ -1563,11 +1699,11 @@ class App(ProjectMixin, tk.Tk):
                 merged = cv2.resize(merged, (w, h), interpolation=cv2.INTER_NEAREST)
             mean_score = float(np.mean(scores)) if scores else 0.0
             self._progress_ts(100, "ROI scan done")
-            self._msg_queue.put(("roi_scan_done", (merged, mean_score, len(boxes))))
+            self._msg_queue.put(("roi_scan_done", (merged, mean_score, len(boxes), tag)))
         except Exception:
             self._msg_queue.put(("error", traceback.format_exc()))
 
-    def _worker_near_miss(self, params, image_rgb):
+    def _worker_near_miss(self, params, image_rgb, tag):
         try:
             h, w = image_rgb.shape[:2]
             scale = 1.0
@@ -1576,12 +1712,14 @@ class App(ProjectMixin, tk.Tk):
             self._progress_ts(20, "Computing near-miss overlay...")
             nm_mask = compute_near_miss_mask(image_rgb, params, scale)
             self._progress_ts(100, "Near-miss overlay ready")
-            self._msg_queue.put(("near_miss_done", nm_mask))
+            self._msg_queue.put(("near_miss_done", (nm_mask, tag)))
         except Exception:
             self._msg_queue.put(("error", traceback.format_exc()))
 
     def _worker_apply_manual(self, params, res, mask, note,
-                             in_queue, queue_order, prior_results, meta_cols):
+                             in_queue, queue_order, prior_results, meta_cols, tag):
+        # `res` is a copy: the displayed result is never half-updated, and
+        # releasing the original's arrays cannot break this worker.
         try:
             res.combined_mask = mask
             res.params_note = note
@@ -1601,7 +1739,7 @@ class App(ProjectMixin, tk.Tk):
                         metadata=meta_cols,
                     )
             self._progress_ts(100, "Manual edits saved")
-            self._msg_queue.put(("manual_applied", (res, xlsx_path)))
+            self._msg_queue.put(("manual_applied", (res, xlsx_path, tag)))
         except Exception:
             self._msg_queue.put(("error", traceback.format_exc()))
 
@@ -1641,11 +1779,19 @@ class App(ProjectMixin, tk.Tk):
                     self._project_masks.pop(path, None)
                     self.mark_dirty()
                     self._set_queue_status(path, f"Done: {len(res.detections)} defects")
-                    self._show_result(res)
-                    self._release_inactive_results(path)
+                    if self._edit_dirty and self._edit_active():
+                        # never pull the view away from unsaved edits
+                        self._log(f"{Path(path).name} finished; still showing your "
+                                  f"unsaved edits on "
+                                  f"{Path(self._edit_result.image_path).name}.")
+                        self._release_inactive_results(self._edit_result.image_path)
+                    else:
+                        self._show_result(res)
+                        self._select_queue_row(path)
+                        self._release_inactive_results(path)
                 elif kind == "points_done":
-                    merged, mean_score, n_pos = payload
-                    if self._edit_active():
+                    merged, mean_score, n_pos, tag = payload
+                    if self._job_still_current(tag, "SAM2 point result"):
                         self._push_undo()
                         np.bitwise_or(self._edit_mask, merged, out=self._edit_mask)
                         self._edit_pos = []
@@ -1658,8 +1804,8 @@ class App(ProjectMixin, tk.Tk):
                         )
                     self._set_busy(False)
                 elif kind == "roi_scan_done":
-                    merged, mean_score, n_boxes = payload
-                    if self._edit_active() and n_boxes > 0:
+                    merged, mean_score, n_boxes, tag = payload
+                    if self._job_still_current(tag, "ROI scan result") and n_boxes > 0:
                         self._push_undo()
                         np.bitwise_or(self._edit_mask, merged, out=self._edit_mask)
                         self._edit_mark_dirty()
@@ -1670,11 +1816,10 @@ class App(ProjectMixin, tk.Tk):
                         )
                     self._set_busy(False)
                 elif kind == "near_miss_done":
-                    nm_mask = payload
-                    if self._edit_active():
+                    nm_mask, tag = payload
+                    if self._job_still_current(tag, "Near-miss overlay"):
                         self.canvas_overlay.near_miss_mask = nm_mask
                         self.canvas_overlay._redraw()
-                        n = int(np.count_nonzero(nm_mask) > 0)
                         self._log(
                             "Near-miss overlay shown in yellow. "
                             "These regions passed a more sensitive scan - "
@@ -1683,26 +1828,46 @@ class App(ProjectMixin, tk.Tk):
                         self.tabs.select(self.canvas_overlay)
                     self._set_busy(False)
                 elif kind == "manual_applied":
-                    res, xlsx_path = payload
+                    res, xlsx_path, tag = payload
                     self._results_by_path[res.image_path] = res
                     self._project_masks.pop(res.image_path, None)
                     self.mark_dirty()
                     self._set_queue_status(res.image_path,
                                            f"Done: {len(res.detections)} defects (edited)")
-                    self._edit_dirty = False
-                    self.var_edit_info.set("saved")
-                    self._show_result(res, switch_tab=False)
-                    self._begin_edit_session(res)
-                    self.var_edit_info.set("saved")
+                    if self._edit_active() and self._job_tag() == tag:
+                        # still on that image: show the applied result, but keep
+                        # any edits made while the apply was running
+                        later = self._edit_mask.copy()
+                        self._show_result(res, switch_tab=False)
+                        if not np.array_equal(later > 0, res.combined_mask > 0):
+                            self._edit_mask[:] = later
+                            self._edit_mark_dirty()
+                            self.canvas_overlay._redraw()
+                            self._log("Edits made during Apply are kept as unsaved.")
+                        else:
+                            self.var_edit_info.set("saved")
+                    else:
+                        self._log(f"Applied edits of {res.image_name} saved "
+                                  "(another image is shown now).")
+                        shown = (self._edit_result.image_path
+                                 if self._edit_result else None)
+                        self._release_inactive_results(shown)
                     if xlsx_path:
                         self._log(f"batch_results.xlsx updated -> {xlsx_path}")
                     self._set_busy(False)
                 elif kind == "preview":
-                    self._show_preview(payload)
                     self._set_busy(False)
+                    self._show_preview(payload)
                 elif kind == "run_done":
                     self._on_run_done(*payload)
                     self._set_busy(False)
+                elif kind == "morph_done":
+                    self.morph_tab.on_done(*payload)
+                    self._set_busy(False)
+                elif kind == "morph_error":
+                    self._set_busy(False)
+                    self.var_status.set("Pore morphology: see message")
+                    self.morph_tab.on_error(*payload)
                 elif kind == "project_saved":
                     self._on_project_saved(*payload)
                 elif kind == "project_save_failed":
@@ -1757,34 +1922,31 @@ class App(ProjectMixin, tk.Tk):
     # Displaying results
     # ------------------------------------------------------------------
     def _show_preview(self, res: PipelineResult):
+        if (self._edit_dirty and self._edit_active()
+                and self._edit_result.image_path != res.image_path):
+            self._log(f"Preview of {res.image_name} not shown: you have unsaved "
+                      f"edits on {Path(self._edit_result.image_path).name}.")
+            return
+        # every tab switches to the previewed image; SAM2-based tabs are emptied
+        self._clear_result_views()
+        self._begin_edit_session(res)
         self.canvas_original.set_image(res.image_rgb)
         self.canvas_candidates.set_image(res.candidate_mask)
         self.canvas_boxes.set_image(res.boxes_preview)
-        if not self._edit_dirty:
-            self._begin_edit_session(res)
+        if self._queue_item_for_path(res.image_path):
+            self._select_queue_row(res.image_path)
         self.tabs.select(self.canvas_boxes)
         self.var_summary.set(
             f"Preview: {res.image_name}\nCandidate boxes: {len(res.boxes)}"
         )
 
-    def _show_result(self, res: PipelineResult,
-                     switch_tab=True, from_user=False):
+    def _show_result(self, res: PipelineResult, switch_tab=True, keep_edits=False):
+        """Put `res` in every tab.  Callers must have asked before discarding
+        unsaved edits on another image (_confirm_leave_edits)."""
         same = (self._edit_result is not None
                 and self._edit_result.image_path == res.image_path)
-        if same and self._edit_dirty and from_user:
-            pass        # re-selecting the image being edited keeps its edits
-        elif same or not self._edit_dirty:
+        if not (same and keep_edits and self._edit_dirty):
             self._begin_edit_session(res)
-        elif from_user:
-            if messagebox.askyesno(
-                APP_TITLE,
-                f"You have unsaved edits on "
-                f"{Path(self._edit_result.image_path).name}.\n\n"
-                f"Discard and open {res.image_name}?",
-            ):
-                self._begin_edit_session(res)
-            else:
-                return
 
         self.canvas_original.set_image(res.image_rgb)
         self.canvas_candidates.set_image(res.candidate_mask)
@@ -1941,6 +2103,7 @@ class App(ProjectMixin, tk.Tk):
             "brush_size": self.var_brush_size.get(),
             "brush_rough": self.var_brush_rough.get(),
             "scan_sensitivity": float(self.var_scan_sensitivity.get()),
+            **self.morph_tab.settings_dict(),
         }
 
     def _apply_work_settings(self, data: dict):
@@ -1963,6 +2126,7 @@ class App(ProjectMixin, tk.Tk):
         self.var_brush_size.set(data.get("brush_size", 15))
         self.var_brush_rough.set(data.get("brush_rough", 0))
         self.var_scan_sensitivity.set(data.get("scan_sensitivity", 0.35))
+        self.morph_tab.apply_settings(data)
 
     def _reset_workspace(self):
         """Empty queue, results, metadata and edit session (New/Open project)."""
@@ -2039,7 +2203,7 @@ class App(ProjectMixin, tk.Tk):
             self.metadata = {str(k): v for k, v in meta.items() if isinstance(v, dict)}
         for p in data.get("queue", []):
             if Path(p).exists():
-                self._add_paths_to_queue([p], log=False)
+                self._add_paths_to_queue([p], log=False, check_dupes=False)
         self._apply_work_settings(data)
 
         minutes = data.get("autosave_min", DEFAULT_AUTOSAVE_MIN)
