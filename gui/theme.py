@@ -116,11 +116,25 @@ def setup_theme(root: tk.Tk) -> ttk.Style:
                       ("disabled", C["surface1"])],
           foreground=[("disabled", C["overlay0"])])
 
+    # Compact variants for the tool options bar
+    for name, base in (("Bar", "TButton"), ("WarnBar", "Warn.TButton"),
+                       ("SuccessBar", "Success.TButton")):
+        s.configure(f"{name}.TButton", padding=(6, 3))
+        s.map(f"{name}.TButton", **{k: v for k, v in (
+            ("background", s.map(base, "background")),
+            ("foreground", s.map(base, "foreground"))) if v})
+    s.configure("WarnBar.TButton", background=C["yellow"], foreground=C["crust"])
+    s.configure("SuccessBar.TButton", background=C["green"], foreground=C["crust"],
+                font=(UI_FONT, 9, "bold"))
+
     # Entry
     s.configure("TEntry",
                 fieldbackground=C["surface0"], foreground=C["text"],
                 insertcolor=C["text"], bordercolor=C["surface1"], padding=(4, 2))
     s.map("TEntry", bordercolor=[("focus", C["blue"])])
+    s.configure("Invalid.TEntry", bordercolor=C["red"], lightcolor=C["red"],
+                fieldbackground=C["surface0"], foreground=C["red"])
+    s.map("Invalid.TEntry", bordercolor=[("focus", C["red"])])
 
     # Combobox
     s.configure("TCombobox",
@@ -201,5 +215,24 @@ def setup_theme(root: tk.Tk) -> ttk.Style:
 
     # Separator
     s.configure("TSeparator", background=C["surface1"])
+
+    # Sashes of the resizable panes
+    s.configure("TPanedwindow", background=C["mantle"])
+    s.configure("Sash", sashthickness=5, gripcount=0, background=C["mantle"])
+
+    # Bottom panel / status bar
+    s.configure("Panel.TFrame", background=C["mantle"])
+    s.configure("Status.TFrame", background=C["crust"])
+    s.configure("Status.TLabel", background=C["crust"], foreground=C["subtext0"],
+                font=(UI_FONT, 8))
+    s.configure("Status.TButton", background=C["crust"], foreground=C["subtext0"],
+                font=(UI_FONT, 8), padding=(6, 0), borderwidth=0)
+    s.map("Status.TButton", background=[("active", C["surface0"])])
+
+    # Scrolling over these must not silently change their value (the sidebar
+    # scrolls with the wheel now).
+    for cls in ("TCombobox", "TSpinbox"):
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.unbind_class(cls, seq)
 
     return s

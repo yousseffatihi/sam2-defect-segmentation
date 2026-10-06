@@ -15,24 +15,30 @@ import numpy as np
 from PIL import Image
 
 from core.constants import (
-    APP_TITLE, DEVICE_PRIORITY, DOWNSCALE_CHOICES,
-    IMAGE_EXTENSIONS, MODEL_PRESETS, SETTINGS_FILE,
+    APP_TITLE, AUTOSAVE_CHOICES, DEFAULT_AUTOSAVE_MIN, DEVICE_PRIORITY,
+    DOWNSCALE_CHOICES, IMAGE_EXTENSIONS, MODEL_PRESETS, RECOVERY_FILE,
+    SETTINGS_FILE,
 )
 from core.device import detect_devices
 from core.io import write_batch_xlsx
+from core.metadata import default_fields, labeled
 from core.models import PipelineParams, PipelineResult, apply_override, describe_override
 from core.opencv_stage import (
     compute_near_miss_mask, detect_candidates_scaled, find_candidates_in_roi,
 )
 from core.pipeline import (
-    finalize_result, process_image, release_arrays, restore_arrays,
+    finalize_result, process_image, release_arrays,
 )
 from core.sam2_engine import Sam2Engine
 
 from gui.analysis_canvas import AnalysisCanvas
 from gui.brush import paint_stroke
 from gui.canvas import EditCanvas, ImageCanvas
+from gui.layout import CollapsibleSection, ScrollableFrame, Tooltip
+from gui.metadata_panel import MetadataPanel
+from gui.project_actions import ProjectMixin
 from gui.theme import C, MONO_FONT, UI_FONT, setup_theme
+from gui.toolbox import TOOL_HINTS, TOOL_SHORTCUTS, OptionsBar, Toolbox
 
 from core.analysis import center_to_center_px, circularity_stats
 
@@ -45,12 +51,18 @@ IMAGE_FILETYPES = [
 ]
 
 
-class App(tk.Tk):
+# Widgets that consume plain-letter keys themselves (no tool shortcuts there).
+_TEXT_INPUT_CLASSES = {"TEntry", "Entry", "TSpinbox", "Spinbox", "Text",
+                       "TCombobox"}
+
+
+class App(ProjectMixin, tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1480x940")
-        self.minsize(1100, 720)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"{min(1480, int(sw * 0.92))}x{min(940, int(sh * 0.88))}")
+        self.minsize(900, 560)
 
         setup_theme(self)
 
@@ -62,6 +74,10 @@ class App(tk.Tk):
         self._engine_key: tuple | None = None
         self._loading_override = False
 
+        # per-image process metadata
+        self.meta_fields: list[dict] = default_fields()
+        self.metadata: dict[str, dict] = {}
+
         # manual edit session
         self._edit_result: PipelineResult | None = None
         self._edit_mask: np.ndarray | None = None
@@ -71,11 +87,21 @@ class App(tk.Tk):
         self._undo_stack: list = []
         self._edit_rng = np.random.default_rng(0)
 
+        self._init_project_state()
         self._build_vars()
         self._build_ui()
-        self._load_settings()
-        self._on_mode_change()
+        self._suspend_dirty += 1
+        try:
+            self._load_settings()
+            self._on_mode_change()
+        finally:
+            self._suspend_dirty -= 1
+        self._watch_vars_for_changes()
+        self._bind_shortcuts()
+        self._update_title()
+        self._schedule_autosave()
         self.after(100, self._poll_queue)
+        self.after(400, self._check_recovery)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         threading.Thread(target=self._detect_devices_bg, daemon=True).start()
@@ -119,36 +145,172 @@ class App(tk.Tk):
         self.var_brush_rough = tk.IntVar(value=0)
         self.var_scan_sensitivity = tk.DoubleVar(value=0.35)
         self.var_edit_info = tk.StringVar(value="")
+        self.var_points_info = tk.StringVar(value="")
+        self.var_hint = tk.StringVar(value=TOOL_HINTS["pan"])
+        self.var_tool.trace_add(
+            "write", lambda *_: self.var_hint.set(TOOL_HINTS[self.var_tool.get()]))
+
+        # project / layout
+        self.var_autosave_min = tk.IntVar(value=DEFAULT_AUTOSAVE_MIN)
+        self.var_autosave_status = tk.StringVar(value="")
+        self.var_det_title = tk.StringVar(value="DETECTIONS")
 
     # ------------------------------------------------------------------
     # UI
     # ------------------------------------------------------------------
     def _build_ui(self):
-        root = ttk.Frame(self, padding=8)
-        root.pack(fill="both", expand=True)
+        self._build_menu()
+        outer = ttk.Frame(self)
+        outer.pack(fill="both", expand=True)
+        self._build_status_bar(outer)
 
-        # ── Left panel ────────────────────────────────────────────────
-        left = ttk.Frame(root, width=370)
-        left.pack(side="left", fill="y", padx=(0, 8))
-        left.pack_propagate(False)
+        # ── sidebar | work area (resizable) ───────────────────────────
+        self.hpane = ttk.PanedWindow(outer, orient="horizontal")
+        self.hpane.pack(fill="both", expand=True)
 
-        self._build_left_panel(left)
+        self.sidebar = ttk.Frame(self.hpane, width=380)
+        self._build_sidebar(self.sidebar)
+        self.hpane.add(self.sidebar, weight=0)
 
-        # ── Right panel ───────────────────────────────────────────────
-        right = ttk.Frame(root)
-        right.pack(side="left", fill="both", expand=True)
+        work = ttk.Frame(self.hpane)
+        self.hpane.add(work, weight=1)
 
-        self._build_pore_toolbar(right)
-        self._build_viewer(right)
-        self._build_status_bar(right)
+        # ── toolbox strip | options bar + viewer/panel ────────────────
+        self.toolbox = Toolbox(work, self.var_tool, self._select_tool)
+        self.toolbox.pack(side="left", fill="y")
+        center = ttk.Frame(work)
+        center.pack(side="left", fill="both", expand=True)
 
-    # ── Left panel sections ──────────────────────────────────────────
-    def _build_left_panel(self, parent):
-        # Mode
-        mode_f = ttk.LabelFrame(parent, text="Mode", padding=8)
-        mode_f.pack(fill="x", pady=(0, 6))
-        mrow = ttk.Frame(mode_f)
-        mrow.pack(fill="x")
+        self.options_bar = OptionsBar(center, self)
+        self.options_bar.pack(fill="x")
+        self.btn_sam2_points = self.options_bar.btn_sam2_points
+        self.btn_apply = self.options_bar.btn_apply
+
+        self.vpane = ttk.PanedWindow(center, orient="vertical")
+        self.vpane.pack(fill="both", expand=True)
+        viewer = ttk.Frame(self.vpane)
+        self._build_viewer(viewer)
+        self.vpane.add(viewer, weight=1)
+        self.bottom_panel = ttk.Frame(self.vpane, style="Panel.TFrame", height=190)
+        self._build_bottom_panel(self.bottom_panel)
+        self.vpane.add(self.bottom_panel, weight=0)
+
+        self._sidebar_width = 380 if self.winfo_screenwidth() >= 1400 else 330
+        self._panel_height = 190
+        self._sidebar_visible = True
+        self._panel_visible = True
+        self._panes_ready = False
+        self.after(150, self._apply_pane_sizes)
+
+    def _build_menu(self):
+        opts = dict(bg=C["mantle"], fg=C["text"], activebackground=C["surface1"],
+                    activeforeground=C["text"], tearoff=False, borderwidth=0,
+                    selectcolor=C["blue"])
+        bar = tk.Menu(self, **opts)
+
+        fm = tk.Menu(bar, **opts)
+        fm.add_command(label="New Project", accelerator="Ctrl+N",
+                       command=self.new_project)
+        fm.add_command(label="Open Project...", accelerator="Ctrl+O",
+                       command=self.open_project)
+        self.menu_recent = tk.Menu(fm, **opts)
+        fm.add_cascade(label="Open Recent", menu=self.menu_recent)
+        fm.add_separator()
+        fm.add_command(label="Save Project", accelerator="Ctrl+S",
+                       command=self.save_project)
+        fm.add_command(label="Save Project As...", accelerator="Ctrl+Shift+S",
+                       command=self.save_project_as)
+        am = tk.Menu(fm, **opts)
+        for minutes in AUTOSAVE_CHOICES:
+            am.add_radiobutton(
+                label="Off" if minutes == 0 else f"Every {minutes} min",
+                value=minutes, variable=self.var_autosave_min,
+                command=self._schedule_autosave,
+            )
+        fm.add_cascade(label="Auto-save", menu=am)
+        fm.add_separator()
+        fm.add_command(label="Export Results to Excel...",
+                       command=self._export_results_xlsx)
+        fm.add_separator()
+        fm.add_command(label="Exit", command=self._on_close)
+        bar.add_cascade(label="File", menu=fm)
+
+        em = tk.Menu(bar, **opts)
+        em.add_command(label="Undo Mask Edit", accelerator="Ctrl+Z",
+                       command=self._edit_undo)
+        em.add_command(label="Apply & Save Edits", accelerator="Ctrl+Enter",
+                       command=self._apply_manual)
+        em.add_separator()
+        em.add_command(label="Clear Points", command=self._edit_clear_points)
+        em.add_command(label="Reset Mask", command=self._edit_reset_mask)
+        bar.add_cascade(label="Edit", menu=em)
+
+        vm = tk.Menu(bar, **opts)
+        vm.add_command(label="Toggle Sidebar", accelerator="Ctrl+B",
+                       command=self._toggle_sidebar)
+        vm.add_command(label="Toggle Log Panel", accelerator="Ctrl+J",
+                       command=self._toggle_panel)
+        vm.add_separator()
+        vm.add_command(label="Expand All Sections",
+                       command=lambda: self._set_all_sections(True))
+        vm.add_command(label="Collapse All Sections",
+                       command=lambda: self._set_all_sections(False))
+        bar.add_cascade(label="View", menu=vm)
+
+        self.configure(menu=bar)
+        self._rebuild_recent_menu()
+
+    # ── Sidebar ──────────────────────────────────────────────────────
+    def _build_sidebar(self, parent):
+        # Run controls stay pinned below the scrolling sections.
+        act = ttk.Frame(parent, padding=(8, 6, 8, 8))
+        act.pack(side="bottom", fill="x")
+        self.btn_run = ttk.Button(act, text="Run Full Pipeline",
+                                  style="Primary.TButton", command=self._run)
+        self.btn_run.pack(fill="x")
+        self.btn_preview = ttk.Button(act, text="Preview Candidates (OpenCV only)",
+                                      command=self._run_preview)
+        self.btn_preview.pack(fill="x", pady=(4, 4))
+        self.progress = ttk.Progressbar(act, maximum=100)
+        self.progress.pack(fill="x", pady=(0, 2))
+        self._wrap_labels: list = []
+        lbl = ttk.Label(act, textvariable=self.var_status, style="Dim.TLabel",
+                        wraplength=355)
+        lbl.pack(anchor="w")
+        self._wrap_labels.append(lbl)
+        ttk.Separator(parent).pack(side="bottom", fill="x")
+
+        self.side_scroll = ScrollableFrame(parent)
+        self.side_scroll.pack(fill="both", expand=True)
+        body = self.side_scroll.body
+        body.bind("<Configure>", self._on_sidebar_resize, add="+")
+        self._sections: dict[str, CollapsibleSection] = {}
+
+        def section(title, opened=True):
+            sec = CollapsibleSection(body, title, opened,
+                                     on_toggle=lambda *_: self._save_settings())
+            sec.pack(fill="x", pady=(0, 1))
+            self._sections[title] = sec
+            return sec.body
+
+        self._build_files_section(section("Files"))
+        self._build_compute_section(section("Compute", opened=False))
+        self._build_params_section(section("Detection Parameters"))
+        self.metadata_panel = MetadataPanel(section("Image Metadata"), self)
+        self.metadata_panel.pack(fill="x")
+        sum_body = section("Summary")
+        lbl = ttk.Label(sum_body, textvariable=self.var_summary,
+                        justify="left", wraplength=345)
+        lbl.pack(anchor="w")
+        self._wrap_labels.append(lbl)
+
+    def _on_sidebar_resize(self, event):
+        for lbl in self._wrap_labels:
+            lbl.configure(wraplength=max(150, event.width - 30))
+
+    def _build_files_section(self, parent):
+        mrow = ttk.Frame(parent)
+        mrow.pack(fill="x", pady=(0, 6))
         ttk.Radiobutton(mrow, text="Single image", value="single",
                         variable=self.var_mode,
                         command=self._on_mode_change).pack(side="left")
@@ -156,103 +318,246 @@ class App(tk.Tk):
                         variable=self.var_mode,
                         command=self._on_mode_change).pack(side="left", padx=(14, 0))
 
-        # Files
-        files_f = ttk.LabelFrame(parent, text="Files", padding=8)
-        files_f.pack(fill="x", pady=(0, 6))
-
-        self.single_frame = ttk.Frame(files_f)
+        self.single_frame = ttk.Frame(parent)
         self.single_frame.pack(fill="x")
         self._path_row(self.single_frame, "Image", self.var_image, self._browse_image)
 
-        self.batch_frame = ttk.Frame(files_f)
+        self.batch_frame = ttk.Frame(parent)
         self._build_queue_controls(self.batch_frame)
 
         self._checkpoint_row = self._path_row(
-            files_f, "Checkpoint", self.var_checkpoint, self._browse_checkpoint
+            parent, "Checkpoint", self.var_checkpoint, self._browse_checkpoint
         )
-        self._path_row(files_f, "Output dir", self.var_output, self._browse_output)
+        self._path_row(parent, "Output dir", self.var_output, self._browse_output)
 
-        model_row = ttk.Frame(files_f)
+        model_row = ttk.Frame(parent)
         model_row.pack(fill="x", pady=(4, 0))
-        ttk.Label(model_row, text="Model", width=12).pack(side="left")
+        ttk.Label(model_row, text="Model", width=11).pack(side="left")
         ttk.Combobox(model_row, textvariable=self.var_model, state="readonly",
                      values=list(MODEL_PRESETS.keys()), width=14).pack(side="left")
 
-        # Compute
-        comp_f = ttk.LabelFrame(parent, text="Compute", padding=8)
-        comp_f.pack(fill="x", pady=(0, 6))
-
-        dev_row = ttk.Frame(comp_f)
+    def _build_compute_section(self, parent):
+        dev_row = ttk.Frame(parent)
         dev_row.pack(fill="x", pady=2)
         ttk.Label(dev_row, text="Device", width=18).pack(side="left")
         self.device_combo = ttk.Combobox(dev_row, textvariable=self.var_device,
                                          state="readonly", values=["auto"], width=13)
         self.device_combo.pack(side="left")
 
-        thr_row = ttk.Frame(comp_f)
+        thr_row = ttk.Frame(parent)
         thr_row.pack(fill="x", pady=2)
         ttk.Label(thr_row, text="CPU threads (0=auto)", width=18).pack(side="left")
         ttk.Spinbox(thr_row, textvariable=self.var_cpu_threads,
                     from_=0, to=128, width=13).pack(side="left")
 
-        ds_row = ttk.Frame(comp_f)
+        ds_row = ttk.Frame(parent)
         ds_row.pack(fill="x", pady=2)
         ttk.Label(ds_row, text="Max process size", width=18).pack(side="left")
         ttk.Combobox(ds_row, textvariable=self.var_max_side, state="readonly",
                      values=DOWNSCALE_CHOICES, width=13).pack(side="left")
 
-        ttk.Label(comp_f, textvariable=self.var_device_info, style="Dim.TLabel",
-                  wraplength=340, justify="left").pack(anchor="w", pady=(4, 0))
+        lbl = ttk.Label(parent, textvariable=self.var_device_info, style="Dim.TLabel",
+                        wraplength=340, justify="left")
+        lbl.pack(anchor="w", pady=(4, 0))
+        self._wrap_labels.append(lbl)
 
-        # Detection params
-        param_f = ttk.LabelFrame(parent, text="Detection Parameters", padding=8)
-        param_f.pack(fill="x", pady=(0, 6))
-        self._param_row(param_f, "Min area (px)", self.var_min_area, 1, 10_000)
-        self._param_row(param_f, "Max area (px)", self.var_max_area, 100, 10_000_000)
-        self._param_row(param_f, "BG kernel size", self.var_bg_kernel, 3, 501)
-        self._param_row(param_f, "Box padding (px)", self.var_padding, 0, 100)
-        self._param_row(param_f, "Min dark strength", self.var_dark_strength, 0, 255)
-        self._param_row(param_f, "µm/pixel (0=off)", self.var_um_per_px, 0, 100,
+    def _build_params_section(self, parent):
+        self._param_row(parent, "Min area (px)", self.var_min_area, 1, 10_000)
+        self._param_row(parent, "Max area (px)", self.var_max_area, 100, 10_000_000)
+        self._param_row(parent, "BG kernel size", self.var_bg_kernel, 3, 501)
+        self._param_row(parent, "Box padding (px)", self.var_padding, 0, 100)
+        self._param_row(parent, "Min dark strength", self.var_dark_strength, 0, 255)
+        self._param_row(parent, "µm/pixel (0=off)", self.var_um_per_px, 0, 100,
                         is_float=True)
-        ttk.Checkbutton(param_f, text="Save outputs to disk",
+        ttk.Checkbutton(parent, text="Save outputs to disk",
                         variable=self.var_save).pack(anchor="w", pady=(6, 0))
 
-        # Action buttons
-        act = ttk.Frame(parent)
-        act.pack(fill="x", pady=(0, 6))
-        self.btn_run = ttk.Button(act, text="Run Full Pipeline",
-                                  style="Primary.TButton", command=self._run)
-        self.btn_run.pack(fill="x")
-        self.btn_preview = ttk.Button(act, text="Preview Candidates (OpenCV only)",
-                                      command=self._run_preview)
-        self.btn_preview.pack(fill="x", pady=(4, 0))
-
-        self.progress = ttk.Progressbar(parent, maximum=100)
-        self.progress.pack(fill="x", pady=(0, 2))
-        ttk.Label(parent, textvariable=self.var_status,
-                  style="Dim.TLabel", wraplength=355).pack(anchor="w")
-
-        # Summary
-        sum_f = ttk.LabelFrame(parent, text="Summary", padding=8)
-        sum_f.pack(fill="x", pady=(6, 6))
-        ttk.Label(sum_f, textvariable=self.var_summary,
-                  justify="left", wraplength=345).pack(anchor="w")
+    # ── Bottom panel (Log / Detections) ──────────────────────────────
+    def _build_bottom_panel(self, parent):
+        head = tk.Frame(parent, bg=C["mantle"])
+        head.pack(fill="x")
+        body = ttk.Frame(parent)
+        body.pack(fill="both", expand=True)
 
         # Log
-        log_f = ttk.LabelFrame(parent, text="Log", padding=4)
-        log_f.pack(fill="both", expand=True)
+        log_f = ttk.Frame(body)
         self.log_text = tk.Text(
-            log_f, height=5, width=44, state="disabled",
+            log_f, height=5, state="disabled",
             font=(MONO_FONT, 9),
             bg=C["mantle"], fg=C["text"],
             insertbackground=C["text"],
             selectbackground=C["blue"], selectforeground=C["crust"],
-            relief="flat", borderwidth=0,
+            relief="flat", borderwidth=0, padx=6, pady=4,
         )
         sb = ttk.Scrollbar(log_f, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=sb.set)
-        self.log_text.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        self.log_text.pack(side="left", fill="both", expand=True)
+
+        # Detections table (circularity + perimeter)
+        det_f = ttk.Frame(body)
+        cols = ("id", "area_px", "area_um2", "circularity", "perimeter_px",
+                "center_x", "center_y")
+        hdrs = ("ID", "Area (px)", "Area (µm²)", "Circularity", "Perimeter (px)",
+                "Centre X", "Centre Y")
+        widths = (40, 85, 85, 90, 105, 80, 80)
+        self.tree = ttk.Treeview(det_f, columns=cols, show="headings", height=4)
+        for c, hdr, w in zip(cols, hdrs, widths):
+            self.tree.heading(c, text=hdr,
+                              command=lambda cc=c: self._sort_tree(cc, False))
+            self.tree.column(c, width=w, anchor="e")
+        vs = ttk.Scrollbar(det_f, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vs.set)
+        vs.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+
+        self._panel_frames = {"log": log_f, "det": det_f}
+        self._panel_tab_labels = {}
+        for key, var in (("log", tk.StringVar(value="LOG")),
+                         ("det", self.var_det_title)):
+            lbl = tk.Label(head, textvariable=var, bg=C["mantle"], fg=C["subtext0"],
+                           font=(UI_FONT, 8, "bold"), padx=10, pady=5,
+                           cursor="hand2")
+            lbl.pack(side="left")
+            lbl.bind("<Button-1>", lambda _e, k=key: self._show_panel_tab(k))
+            self._panel_tab_labels[key] = lbl
+
+        def head_btn(text, cmd, tip):
+            b = tk.Label(head, text=text, bg=C["mantle"], fg=C["subtext0"],
+                         font=(UI_FONT, 9, "bold"), padx=8, cursor="hand2")
+            b.pack(side="right")
+            b.bind("<Button-1>", lambda _e: cmd())
+            b.bind("<Enter>", lambda _e: b.configure(fg=C["text"]))
+            b.bind("<Leave>", lambda _e: b.configure(fg=C["subtext0"]))
+            Tooltip(b, tip)
+
+        head_btn("x", self._toggle_panel, "Hide panel  (Ctrl+J)")
+        head_btn("Clear", self._clear_log, "Clear the log")
+        self._show_panel_tab("log")
+
+    def _show_panel_tab(self, key):
+        for k, f in self._panel_frames.items():
+            on = k == key
+            if on:
+                f.pack(fill="both", expand=True)
+            else:
+                f.pack_forget()
+            self._panel_tab_labels[k].configure(
+                fg=C["text"] if on else C["subtext0"],
+                font=(UI_FONT, 8, "bold underline" if on else "bold"),
+            )
+        self._panel_tab = key
+
+    def _clear_log(self):
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    # ── Pane show/hide ───────────────────────────────────────────────
+    def _apply_pane_sizes(self):
+        if self.vpane.winfo_height() < 100:      # not mapped yet
+            self.after(100, self._apply_pane_sizes)
+            return
+        if not self._sidebar_visible:
+            self._sidebar_visible = True
+            self._toggle_sidebar()
+        elif self.hpane.panes():
+            self.hpane.sashpos(0, self._sidebar_width)
+        if not self._panel_visible:
+            self._panel_visible = True
+            self._toggle_panel()
+        else:
+            self._place_panel_sash()
+        self._panes_ready = True
+
+    def _place_panel_sash(self):
+        h = self.vpane.winfo_height()
+        if h > 50:
+            self.vpane.sashpos(0, max(120, h - self._panel_height))
+
+    def _remember_pane_sizes(self):
+        if not self._panes_ready:
+            return
+        if self._sidebar_visible and len(self.hpane.panes()) > 1:
+            self._sidebar_width = max(220, self.hpane.sashpos(0))
+        if self._panel_visible and len(self.vpane.panes()) > 1:
+            self._panel_height = max(
+                60, self.vpane.winfo_height() - self.vpane.sashpos(0))
+
+    def _toggle_sidebar(self):
+        self._remember_pane_sizes()
+        if self._sidebar_visible:
+            self.hpane.forget(self.sidebar)
+        else:
+            self.hpane.insert(0, self.sidebar, weight=0)
+            self.after_idle(lambda: self.hpane.sashpos(0, self._sidebar_width))
+        self._sidebar_visible = not self._sidebar_visible
+
+    def _toggle_panel(self, show=None):
+        if show is not None and show == self._panel_visible:
+            return
+        self._remember_pane_sizes()
+        if self._panel_visible:
+            self.vpane.forget(self.bottom_panel)
+        else:
+            self.vpane.add(self.bottom_panel, weight=0)
+            self.after_idle(self._place_panel_sash)
+        self._panel_visible = not self._panel_visible
+
+    def _set_all_sections(self, opened):
+        for sec in self._sections.values():
+            sec.set_open(opened)
+        self._save_settings()
+
+    # ── Keyboard shortcuts ───────────────────────────────────────────
+    def _bind_shortcuts(self):
+        def guarded(fn, allow_in_text=False):
+            def handler(event):
+                if not allow_in_text and event.widget.winfo_class() in _TEXT_INPUT_CLASSES:
+                    return None
+                fn()
+                return "break"
+            return handler
+
+        for seq, fn in (
+            ("<Control-n>", self.new_project),
+            ("<Control-o>", self.open_project),
+            ("<Control-s>", self.save_project),
+            ("<Control-S>", self.save_project_as),
+            ("<Control-Shift-S>", self.save_project_as),
+            ("<Control-b>", self._toggle_sidebar),
+            ("<Control-j>", self._toggle_panel),
+            ("<Control-Return>", self._apply_manual),
+        ):
+            self.bind(seq, guarded(fn, allow_in_text=True))
+        self.bind("<Control-z>", guarded(self._edit_undo))
+        for key, tool in TOOL_SHORTCUTS.items():
+            self.bind(f"<KeyPress-{key}>",
+                      guarded(lambda t=tool: self._select_tool(t)))
+        self.bind("<KeyPress-bracketleft>", guarded(lambda: self._nudge_brush(-1)))
+        self.bind("<KeyPress-bracketright>", guarded(lambda: self._nudge_brush(1)))
+
+    def _nudge_brush(self, direction):
+        try:
+            size = int(self.var_brush_size.get())
+        except (tk.TclError, ValueError):
+            size = 15
+        step = max(1, size // 5)
+        self.var_brush_size.set(max(2, min(300, size + direction * step)))
+
+    def _watch_vars_for_changes(self):
+        for var in (
+            self.var_mode, self.var_image, self.var_checkpoint, self.var_output,
+            self.var_model, self.var_min_area, self.var_max_area,
+            self.var_bg_kernel, self.var_padding, self.var_dark_strength,
+            self.var_um_per_px, self.var_save, self.var_device,
+            self.var_cpu_threads, self.var_max_side,
+        ):
+            var.trace_add("write", self.mark_dirty)
+        self.var_image.trace_add("write", lambda *_: self._refresh_metadata_targets())
+
+    # ── Left panel sections ──────────────────────────────────────────
+
 
     def _build_queue_controls(self, parent):
         row1 = ttk.Frame(parent)
@@ -280,20 +585,26 @@ class App(tk.Tk):
         qframe = ttk.Frame(parent)
         qframe.pack(fill="x")
         self.queue_tree = ttk.Treeview(
-            qframe, columns=("status", "params"),
-            show="tree headings", height=5, selectmode="browse",
+            qframe, columns=("status", "params", "meta"),
+            show="tree headings", height=6, selectmode="extended",
         )
         self.queue_tree.heading("#0", text="Image")
         self.queue_tree.heading("status", text="Status")
         self.queue_tree.heading("params", text="Params")
-        self.queue_tree.column("#0", width=145)
-        self.queue_tree.column("status", width=100)
-        self.queue_tree.column("params", width=55, anchor="center")
+        self.queue_tree.heading("meta", text="Meta")
+        self.queue_tree.column("#0", width=120)
+        self.queue_tree.column("status", width=95, stretch=False)
+        self.queue_tree.column("params", width=52, anchor="center", stretch=False)
+        self.queue_tree.column("meta", width=40, anchor="center", stretch=False)
         qs = ttk.Scrollbar(qframe, orient="vertical", command=self.queue_tree.yview)
         self.queue_tree.configure(yscrollcommand=qs.set)
         self.queue_tree.pack(side="left", fill="both", expand=True)
         qs.pack(side="right", fill="y")
         self.queue_tree.bind("<<TreeviewSelect>>", self._on_queue_select)
+        ttk.Label(parent, style="Dim.TLabel",
+                  text="Ctrl/Shift-click to select several images "
+                       "(e.g. to set their metadata together).").pack(
+            anchor="w", pady=(2, 0))
 
         # Tag colors for queue rows
         self.queue_tree.tag_configure("ok", foreground=C["green"])
@@ -301,80 +612,7 @@ class App(tk.Tk):
         self.queue_tree.tag_configure("running", foreground=C["yellow"])
 
     # ── Pore toolbar ─────────────────────────────────────────────────
-    def _build_pore_toolbar(self, parent):
-        toolbar = ttk.LabelFrame(
-            parent, text="Pore Correction Tools  (active on Overlay tab)", padding=6
-        )
-        toolbar.pack(fill="x", pady=(0, 4))
 
-        # Row 1 - tool selection
-        row1 = ttk.Frame(toolbar)
-        row1.pack(fill="x")
-        ttk.Label(row1, text="Tool:", style="Accent.TLabel").pack(side="left")
-        for label, val in (
-            ("Pan / Zoom", "pan"),
-            ("Mark Points", "points"),
-            ("Brush", "brush"),
-            ("Scan ROI", "scan_roi"),
-        ):
-            ttk.Radiobutton(row1, text=label, value=val, variable=self.var_tool,
-                            command=self._on_tool_change).pack(side="left", padx=(8, 0))
-
-        ttk.Separator(row1, orient="vertical").pack(side="left", fill="y",
-                                                    padx=(12, 12))
-        ttk.Label(row1, text="Brush size:").pack(side="left")
-        ttk.Spinbox(row1, textvariable=self.var_brush_size, from_=2, to=300,
-                    width=5).pack(side="left", padx=(3, 0))
-        ttk.Label(row1, text="px  Roughness:").pack(side="left", padx=(6, 0))
-        ttk.Spinbox(row1, textvariable=self.var_brush_rough, from_=0, to=100,
-                    width=5).pack(side="left", padx=(3, 0))
-        ttk.Label(row1, text="%").pack(side="left")
-
-        # Row 2 - sensitivity + actions
-        row2 = ttk.Frame(toolbar)
-        row2.pack(fill="x", pady=(6, 0))
-
-        ttk.Label(row2, text="ROI sensitivity:").pack(side="left")
-        ttk.Scale(row2, from_=0.05, to=1.0, orient="horizontal",
-                  variable=self.var_scan_sensitivity,
-                  length=100).pack(side="left", padx=(4, 0))
-        self.lbl_sensitivity = ttk.Label(row2, text="35 %", style="Dim.TLabel")
-        self.lbl_sensitivity.pack(side="left", padx=(4, 12))
-        self.var_scan_sensitivity.trace_add("write", self._update_sensitivity_label)
-
-        ttk.Separator(row2, orient="vertical").pack(side="left", fill="y", padx=(0, 8))
-
-        self.btn_sam2_points = ttk.Button(
-            row2, text="Run SAM2 on Points", style="SAM2.TButton",
-            command=self._run_sam2_points,
-        )
-        self.btn_sam2_points.pack(side="left")
-        ttk.Button(row2, text="Clear Points",
-                   command=self._edit_clear_points).pack(side="left", padx=(6, 0))
-        ttk.Button(row2, text="Show Near-Misses", style="Warn.TButton",
-                   command=self._show_near_misses).pack(side="left", padx=(6, 0))
-        ttk.Button(row2, text="Undo",
-                   command=self._edit_undo).pack(side="left", padx=(6, 0))
-        ttk.Button(row2, text="Reset Mask",
-                   command=self._edit_reset_mask).pack(side="left", padx=(6, 0))
-        self.btn_apply = ttk.Button(
-            row2, text="Apply & Save", style="Success.TButton",
-            command=self._apply_manual,
-        )
-        self.btn_apply.pack(side="left", padx=(12, 0))
-        ttk.Label(row2, textvariable=self.var_edit_info,
-                  foreground=C["yellow"]).pack(side="left", padx=(10, 0))
-
-        # Row 3 - hints
-        hints = (
-            "Points: L-click = defect   R-click = background  |  "
-            "Brush: L-drag = paint   R-drag = erase  |  "
-            "Scan ROI: drag to draw box -> auto-scan  |  "
-            "Near-Misses: orange overlay of marginal candidates  |  "
-            "Middle-drag = pan   Wheel = zoom"
-        )
-        ttk.Label(toolbar, text=hints, style="Dim.TLabel",
-                  wraplength=900).pack(anchor="w", pady=(4, 0))
 
     # ── Image viewer (tabs) ──────────────────────────────────────────
     def _build_viewer(self, parent):
@@ -391,25 +629,7 @@ class App(tk.Tk):
         self.tabs.add(self.canvas_candidates, text="Candidate Mask")
         self.tabs.add(self.canvas_boxes, text="Candidate Boxes")
         self.tabs.add(self.canvas_mask, text="SAM2 Mask")
-        self.tabs.add(self.canvas_overlay, text="Overlay")
-
-        # Detections table (now includes circularity + perimeter)
-        det_tab = ttk.Frame(self.tabs)
-        self.tabs.add(det_tab, text="Detections")
-        cols = ("id", "area_px", "area_um2", "circularity", "perimeter_px",
-                "center_x", "center_y")
-        hdrs = ("ID", "Area (px)", "Area (µm²)", "Circularity", "Perimeter (px)",
-                "Centre X", "Centre Y")
-        widths = (40, 85, 85, 90, 105, 80, 80)
-        self.tree = ttk.Treeview(det_tab, columns=cols, show="headings")
-        for c, hdr, w in zip(cols, hdrs, widths):
-            self.tree.heading(c, text=hdr,
-                              command=lambda cc=c: self._sort_tree(cc, False))
-            self.tree.column(c, width=w, anchor="e")
-        vs = ttk.Scrollbar(det_tab, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vs.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        vs.pack(side="right", fill="y")
+        self.tabs.add(self.canvas_overlay, text="Overlay  (edit)")
 
         # 20x Analysis tab
         tab_20x = ttk.Frame(self.tabs)
@@ -474,14 +694,21 @@ class App(tk.Tk):
                   style="Dim.TLabel").pack(side="right", padx=(0, 10))
 
     def _build_status_bar(self, parent):
-        bar = ttk.Frame(parent)
-        bar.pack(fill="x", pady=(2, 0))
-        ttk.Label(
-            bar,
-            text="Wheel = zoom  |  Drag = pan  |  Double-click = fit  |  "
-                 "Click queued image to view result",
-            style="Dim.TLabel",
-        ).pack(anchor="w")
+        bar = ttk.Frame(parent, style="Status.TFrame", padding=(8, 2))
+        bar.pack(side="bottom", fill="x")
+        ttk.Label(bar, textvariable=self.var_hint, style="Status.TLabel").pack(
+            side="left")
+        for text, cmd, tip in (
+            ("Log panel", self._toggle_panel, "Show / hide the log panel  (Ctrl+J)"),
+            ("Sidebar", self._toggle_sidebar, "Show / hide the sidebar  (Ctrl+B)"),
+        ):
+            b = ttk.Button(bar, text=text, style="Status.TButton", command=cmd)
+            b.pack(side="right", padx=(4, 0))
+            Tooltip(b, tip)
+        ttk.Label(bar, textvariable=self.var_autosave_status,
+                  style="Status.TLabel").pack(side="right", padx=(0, 12))
+        ttk.Label(bar, textvariable=self.var_edit_info, style="Status.TLabel",
+                  foreground=C["yellow"]).pack(side="right", padx=(0, 16))
 
     # ── Widget helpers ────────────────────────────────────────────────
     def _path_row(self, parent, label, var, browse_cmd) -> ttk.Frame:
@@ -503,9 +730,7 @@ class App(tk.Tk):
             increment=0.01 if is_float else 1,
         ).pack(side="left")
 
-    def _update_sensitivity_label(self, *_):
-        v = self.var_scan_sensitivity.get()
-        self.lbl_sensitivity.configure(text=f"{int(v * 100)} %")
+
 
     # ------------------------------------------------------------------
     # Mode / queue
@@ -518,6 +743,7 @@ class App(tk.Tk):
             self.batch_frame.pack_forget()
             self.single_frame.pack(fill="x", before=self._checkpoint_row)
         self._update_run_button()
+        self._refresh_metadata_targets()
 
     def _update_run_button(self):
         if self.var_mode.get() == "batch":
@@ -535,22 +761,24 @@ class App(tk.Tk):
             if self.queue_tree.item(item, "tags")
         ]
 
-    def _add_paths_to_queue(self, paths):
+    def _add_paths_to_queue(self, paths, log=True):
         existing = set(self._queue_paths())
         added = 0
         for p in paths:
             p = str(Path(p))
             if p in existing:
                 continue
-            mark = "custom" if p in self._per_image_params else ""
             self.queue_tree.insert(
                 "", "end", text=Path(p).name,
-                values=("pending", mark), tags=(p,),
+                values=self._queue_values(p, "pending"), tags=(p,),
             )
             existing.add(p)
             added += 1
         if added:
-            self._log(f"Added {added} image(s) ({len(self.queue_tree.get_children())} total)")
+            self.mark_dirty()
+            if log:
+                self._log(f"Added {added} image(s) "
+                          f"({len(self.queue_tree.get_children())} total)")
         self._update_run_button()
 
     def _add_images(self):
@@ -575,10 +803,16 @@ class App(tk.Tk):
     def _remove_selected(self):
         for item in self.queue_tree.selection():
             self.queue_tree.delete(item)
+        self.mark_dirty()
         self._update_run_button()
 
     def _clear_queue(self):
+        if self.queue_tree.get_children() and not messagebox.askyesno(
+            APP_TITLE, "Remove all images from the queue?"
+        ):
+            return
         self.queue_tree.delete(*self.queue_tree.get_children())
+        self.mark_dirty()
         self._update_run_button()
 
     def _queue_item_for_path(self, path):
@@ -588,19 +822,25 @@ class App(tk.Tk):
                 return item
         return None
 
+    def _queue_values(self, path, status):
+        mark = "custom" if path in self._per_image_params else ""
+        n = len([f for f in self.meta_fields
+                 if f["key"] in self.metadata.get(path, {})])
+        meta = f"{n}/{len(self.meta_fields)}" if n else ""
+        return status, mark, meta
+
     def _set_queue_status(self, path, status):
         item = self._queue_item_for_path(path)
         if item:
-            mark = "custom" if path in self._per_image_params else ""
             tag = "ok" if status.startswith("Done") else ("err" if "error" in status.lower() else "running")
-            self.queue_tree.item(item, values=(status, mark), tags=(path, tag))
+            self.queue_tree.item(item, values=self._queue_values(path, status),
+                                 tags=(path, tag))
 
     def _refresh_params_marker(self, path):
         item = self._queue_item_for_path(path)
         if item:
             status = self.queue_tree.item(item, "values")[0]
-            mark = "custom" if path in self._per_image_params else ""
-            self.queue_tree.item(item, values=(status, mark))
+            self.queue_tree.item(item, values=self._queue_values(path, status))
 
     def _selected_queue_path(self) -> str | None:
         sel = self.queue_tree.selection()
@@ -609,7 +849,16 @@ class App(tk.Tk):
         tags = self.queue_tree.item(sel[0], "tags")
         return tags[0] if tags else None
 
+    def _selected_queue_paths(self) -> list[str]:
+        out = []
+        for item in self.queue_tree.selection():
+            tags = self.queue_tree.item(item, "tags")
+            if tags:
+                out.append(tags[0])
+        return out
+
     def _on_queue_select(self, _event):
+        self._refresh_metadata_targets()
         path = self._selected_queue_path()
         if path is None:
             return
@@ -618,7 +867,7 @@ class App(tk.Tk):
             self._apply_override_to_panel(override)
             self._log(f"Loaded custom params for {Path(path).name}")
         res = self._results_by_path.get(path)
-        if res is not None and restore_arrays(res):
+        if res is not None and self._restore_result(res):
             self._show_result(res, switch_tab=False, from_user=True)
             self._release_inactive_results(path)
 
@@ -628,6 +877,77 @@ class App(tk.Tk):
         for path, res in self._results_by_path.items():
             if path != shown_path and res is not self._edit_result:
                 release_arrays(res)
+
+    # ------------------------------------------------------------------
+    # Image metadata
+    # ------------------------------------------------------------------
+    def _metadata_targets(self) -> list[str]:
+        if self.var_mode.get() == "batch":
+            return self._selected_queue_paths()
+        p = self.var_image.get().strip()
+        return [p] if p else []
+
+    def _refresh_metadata_targets(self):
+        if hasattr(self, "metadata_panel"):
+            self.metadata_panel.load_targets(self._metadata_targets())
+
+    def all_image_paths(self) -> list[str]:
+        if self.var_mode.get() == "batch":
+            return self._queue_paths()
+        p = self.var_image.get().strip()
+        return [p] if p else []
+
+    def set_metadata(self, paths, values: dict):
+        """values: {field key: number or None (= clear)}."""
+        for p in paths:
+            d = self.metadata.setdefault(p, {})
+            for k, v in values.items():
+                if v is None:
+                    d.pop(k, None)
+                else:
+                    d[k] = v
+            if not d:
+                del self.metadata[p]
+            self._refresh_params_marker(p)
+        self.mark_dirty()
+
+    def set_meta_fields(self, fields: list[dict]):
+        self.meta_fields = fields
+        self.metadata_panel.rebuild_fields()
+        for p in self._queue_paths():
+            self._refresh_params_marker(p)
+        self.mark_dirty()
+        self._save_settings()
+
+    def _metadata_columns(self, paths) -> dict:
+        """{path: {column header: value}} for export, {} if nothing is set."""
+        if not any(self.metadata.get(p) for p in paths):
+            return {}
+        return {p: labeled(self.meta_fields, self.metadata.get(p)) for p in paths}
+
+    def _export_results_xlsx(self):
+        paths = self._queue_paths() or list(self._results_by_path)
+        results = [self._results_by_path[p] for p in paths
+                   if p in self._results_by_path]
+        if not results:
+            messagebox.showinfo(APP_TITLE, "There are no results to export yet.")
+            return
+        out = filedialog.askdirectory(
+            title="Folder for batch_results.xlsx",
+            initialdir=self.var_output.get() or None,
+        )
+        if not out:
+            return
+        try:
+            import openpyxl  # noqa: F401
+        except ImportError:
+            messagebox.showerror(APP_TITLE, "openpyxl required:\n  pip install openpyxl")
+            return
+        path = write_batch_xlsx(out, results, self._collect_params(), self._log,
+                                metadata=self._metadata_columns(paths))
+        if path:
+            self._log(f"Exported {len(results)} result(s) -> {path}")
+            self.var_status.set(f"Exported {Path(path).name}")
 
     # ------------------------------------------------------------------
     # Per-image custom params
@@ -675,6 +995,7 @@ class App(tk.Tk):
         override = self._collect_override_from_panel()
         self._per_image_params[path] = override
         self._refresh_params_marker(path)
+        self.mark_dirty()
         self._log(f"Custom params for {Path(path).name}: {describe_override(override)}")
         self._save_settings()
         params = self._collect_params()
@@ -684,7 +1005,8 @@ class App(tk.Tk):
             args=(params, [path], True,
                   dict(self._per_image_params),
                   self._queue_paths(),
-                  dict(self._results_by_path)),
+                  dict(self._results_by_path),
+                  self._metadata_columns(self._queue_paths())),
             daemon=True,
         )
         self._worker.start()
@@ -697,6 +1019,7 @@ class App(tk.Tk):
         if path in self._per_image_params:
             del self._per_image_params[path]
             self._refresh_params_marker(path)
+            self.mark_dirty()
             self._log(f"Cleared custom params for {Path(path).name}")
         self._save_settings()
 
@@ -712,19 +1035,17 @@ class App(tk.Tk):
     def _edit_active(self) -> bool:
         return self._edit_result is not None and self._edit_mask is not None
 
-    def _on_tool_change(self):
-        tool = self.var_tool.get()
-        if tool == "pan":
-            return
-        if not self._edit_active():
+    def _select_tool(self, tool: str):
+        if tool != "pan" and not self._edit_active():
             messagebox.showinfo(
                 APP_TITLE,
                 "Run the pipeline (or Preview Candidates) first,\n"
                 "then use the correction tools on the Overlay tab.",
             )
-            self.var_tool.set("pan")
-            return
-        self.tabs.select(self.canvas_overlay)
+            tool = "pan"
+        self.var_tool.set(tool)
+        if tool != "pan":
+            self.tabs.select(self.canvas_overlay)
 
     def _begin_edit_session(self, res: PipelineResult):
         self._edit_result = res
@@ -738,11 +1059,18 @@ class App(tk.Tk):
         self._edit_dirty = False
         self._undo_stack.clear()
         self.var_edit_info.set("")
+        self._update_points_info()
         self.canvas_overlay.set_content(res.image_rgb, self._edit_mask)
+
+    def _update_points_info(self):
+        n_pos, n_neg = len(self._edit_pos), len(self._edit_neg)
+        self.var_points_info.set(
+            f"{n_pos} defect / {n_neg} bg" if n_pos or n_neg else "")
 
     def _edit_mark_dirty(self):
         self._edit_dirty = True
-        self.var_edit_info.set("edited - not saved  (Apply & Save)")
+        self.var_edit_info.set("unsaved edits")
+        self.mark_dirty()
 
     def _push_undo(self):
         if self._edit_mask is None:
@@ -766,6 +1094,8 @@ class App(tk.Tk):
         if not self._edit_active():
             return
         (self._edit_pos if positive else self._edit_neg).append((ix, iy))
+        self._update_points_info()
+        self.mark_dirty()
         kind = "defect" if positive else "background"
         self._log(
             f"Point ({kind}) @ ({ix:.0f}, {iy:.0f})  "
@@ -811,6 +1141,7 @@ class App(tk.Tk):
 
     def _edit_clear_points(self):
         self._edit_pos, self._edit_neg = [], []
+        self._update_points_info()
         self.canvas_overlay._redraw()
         self._log("Cleared all points.")
 
@@ -894,7 +1225,8 @@ class App(tk.Tk):
         self._worker = threading.Thread(
             target=self._worker_apply_manual,
             args=(eff, res, self._edit_mask.copy(), note,
-                  in_queue, self._queue_paths(), dict(self._results_by_path)),
+                  in_queue, self._queue_paths(), dict(self._results_by_path),
+                  self._metadata_columns(self._queue_paths() or [res.image_path])),
             daemon=True,
         )
         self._worker.start()
@@ -919,6 +1251,7 @@ class App(tk.Tk):
         )
         if p:
             self.var_image.set(p)
+            self._refresh_metadata_targets()
             try:
                 img = np.array(Image.open(p).convert("RGB"))
                 self.canvas_original.set_image(img)
@@ -1028,7 +1361,9 @@ class App(tk.Tk):
             args=(params, images, is_batch,
                   dict(self._per_image_params),
                   self._queue_paths() if is_batch else list(images),
-                  dict(self._results_by_path)),
+                  dict(self._results_by_path),
+                  self._metadata_columns(
+                      self._queue_paths() if is_batch else list(images))),
             daemon=True,
         )
         self._worker.start()
@@ -1073,7 +1408,7 @@ class App(tk.Tk):
         return engine
 
     def _worker_run(self, params, images, is_batch, overrides,
-                    queue_order, prior_results):
+                    queue_order, prior_results, meta_cols):
         try:
             engine = self._get_or_load_engine(params)
             n = len(images)
@@ -1095,7 +1430,8 @@ class App(tk.Tk):
                     self._log_ts(f"{Path(image_path).name}: {note}")
                 try:
                     res = process_image(image_path, eff, engine,
-                                        self._log_ts, prog, params_note=note)
+                                        self._log_ts, prog, params_note=note,
+                                        metadata=meta_cols.get(image_path))
                     new_results[image_path] = res
                     self._msg_queue.put(("image_done", (image_path, res)))
                 except Exception as e:
@@ -1117,7 +1453,8 @@ class App(tk.Tk):
                 if ordered:
                     self._progress_ts(100, "Writing batch_results.xlsx...")
                     xlsx_path = write_batch_xlsx(
-                        params.output_dir, ordered, params, self._log_ts
+                        params.output_dir, ordered, params, self._log_ts,
+                        metadata=meta_cols,
                     )
 
             self._msg_queue.put(
@@ -1244,10 +1581,11 @@ class App(tk.Tk):
             self._msg_queue.put(("error", traceback.format_exc()))
 
     def _worker_apply_manual(self, params, res, mask, note,
-                             in_queue, queue_order, prior_results):
+                             in_queue, queue_order, prior_results, meta_cols):
         try:
             res.combined_mask = mask
             res.params_note = note
+            res.metadata = dict(meta_cols.get(res.image_path, {}))
             if res.device in ("", "n/a"):
                 res.device = "manual"
             self._progress_ts(50, "Applying manual edits...")
@@ -1259,7 +1597,8 @@ class App(tk.Tk):
                 if ordered:
                     self._progress_ts(95, "Updating batch_results.xlsx...")
                     xlsx_path = write_batch_xlsx(
-                        params.output_dir, ordered, params, self._log_ts
+                        params.output_dir, ordered, params, self._log_ts,
+                        metadata=meta_cols,
                     )
             self._progress_ts(100, "Manual edits saved")
             self._msg_queue.put(("manual_applied", (res, xlsx_path)))
@@ -1299,6 +1638,8 @@ class App(tk.Tk):
                 elif kind == "image_done":
                     path, res = payload
                     self._results_by_path[path] = res
+                    self._project_masks.pop(path, None)
+                    self.mark_dirty()
                     self._set_queue_status(path, f"Done: {len(res.detections)} defects")
                     self._show_result(res)
                     self._release_inactive_results(path)
@@ -1308,6 +1649,7 @@ class App(tk.Tk):
                         self._push_undo()
                         np.bitwise_or(self._edit_mask, merged, out=self._edit_mask)
                         self._edit_pos = []
+                        self._update_points_info()
                         self._edit_mark_dirty()
                         self.canvas_overlay._redraw()
                         self._log(
@@ -1343,6 +1685,8 @@ class App(tk.Tk):
                 elif kind == "manual_applied":
                     res, xlsx_path = payload
                     self._results_by_path[res.image_path] = res
+                    self._project_masks.pop(res.image_path, None)
+                    self.mark_dirty()
                     self._set_queue_status(res.image_path,
                                            f"Done: {len(res.detections)} defects (edited)")
                     self._edit_dirty = False
@@ -1359,7 +1703,13 @@ class App(tk.Tk):
                 elif kind == "run_done":
                     self._on_run_done(*payload)
                     self._set_busy(False)
+                elif kind == "project_saved":
+                    self._on_project_saved(*payload)
+                elif kind == "project_save_failed":
+                    self._on_project_save_failed(*payload)
                 elif kind == "error":
+                    self._toggle_panel(show=True)
+                    self._show_panel_tab("log")
                     self._log("ERROR:\n" + payload)
                     self.var_status.set("Error - see log")
                     self._set_busy(False)
@@ -1421,7 +1771,9 @@ class App(tk.Tk):
                      switch_tab=True, from_user=False):
         same = (self._edit_result is not None
                 and self._edit_result.image_path == res.image_path)
-        if same or not self._edit_dirty:
+        if same and self._edit_dirty and from_user:
+            pass        # re-selecting the image being edited keeps its edits
+        elif same or not self._edit_dirty:
             self._begin_edit_session(res)
         elif from_user:
             if messagebox.askyesno(
@@ -1451,6 +1803,7 @@ class App(tk.Tk):
                 f"{d.get('perimeter_px', 0):.1f}",
                 f"{d['center_x_px']:.1f}", f"{d['center_y_px']:.1f}",
             ))
+        self.var_det_title.set(f"DETECTIONS ({len(res.detections)})")
 
         # 20x Analysis tab
         if res.circularity_overlay is not None and res.detections:
@@ -1462,7 +1815,9 @@ class App(tk.Tk):
                 f"Most circular: #{stats['max_id']} ({stats['max']:.3f})   "
                 f"Least circular: #{stats['min_id']} ({stats['min']:.3f})"
             )
-        elif not res.detections:
+        else:
+            self.canvas_20x.set_analysis(None, [])
+            self._clear_20x_selection()
             self.var_circ_stats.set("No pores detected")
 
         um = float(self.var_um_per_px.get())
@@ -1565,11 +1920,11 @@ class App(tk.Tk):
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    def _save_settings(self):
-        data = {
+    def _work_settings(self) -> dict:
+        """Settings that belong to a piece of work (saved in projects too)."""
+        return {
             "mode": self.var_mode.get(),
             "image": self.var_image.get(),
-            "queue": self._queue_paths(),
             "checkpoint": self.var_checkpoint.get(),
             "output": self.var_output.get(),
             "model": self.var_model.get(),
@@ -1586,30 +1941,11 @@ class App(tk.Tk):
             "brush_size": self.var_brush_size.get(),
             "brush_rough": self.var_brush_rough.get(),
             "scan_sensitivity": float(self.var_scan_sensitivity.get()),
-            "per_image_params": self._per_image_params,
         }
-        try:
-            SETTINGS_FILE.write_text(json.dumps(data, indent=2))
-        except OSError:
-            pass
 
-    def _load_settings(self):
-        if not SETTINGS_FILE.exists():
-            return
-        try:
-            data = json.loads(SETTINGS_FILE.read_text())
-        except (OSError, json.JSONDecodeError):
-            return
+    def _apply_work_settings(self, data: dict):
         self.var_mode.set(data.get("mode", "single"))
         self.var_image.set(data.get("image", ""))
-        stored = data.get("per_image_params", {})
-        if isinstance(stored, dict):
-            self._per_image_params = {
-                str(k): v for k, v in stored.items() if isinstance(v, dict)
-            }
-        for p in data.get("queue", []):
-            if Path(p).exists():
-                self._add_paths_to_queue([p])
         self.var_checkpoint.set(data.get("checkpoint", ""))
         self.var_output.set(data.get("output", ""))
         self.var_model.set(data.get("model", "tiny"))
@@ -1628,6 +1964,103 @@ class App(tk.Tk):
         self.var_brush_rough.set(data.get("brush_rough", 0))
         self.var_scan_sensitivity.set(data.get("scan_sensitivity", 0.35))
 
+    def _reset_workspace(self):
+        """Empty queue, results, metadata and edit session (New/Open project)."""
+        self.queue_tree.delete(*self.queue_tree.get_children())
+        self._results_by_path.clear()
+        self._per_image_params.clear()
+        self.metadata.clear()
+        self._project_masks.clear()
+        self._mask_cache.clear()
+        self._edit_result = None
+        self._edit_mask = None
+        self._edit_pos, self._edit_neg = [], []
+        self._edit_dirty = False
+        self._undo_stack.clear()
+        self.var_edit_info.set("")
+        self._update_points_info()
+        self.var_tool.set("pan")
+        self.canvas_overlay.mask = None
+        self.canvas_overlay.near_miss_mask = None
+        for cv in (self.canvas_original, self.canvas_candidates,
+                   self.canvas_boxes, self.canvas_mask, self.canvas_overlay):
+            cv.set_image(None)
+        self.canvas_20x.set_analysis(None, [])
+        self._clear_20x_selection()
+        self.tree.delete(*self.tree.get_children())
+        self.var_det_title.set("DETECTIONS")
+        self.var_summary.set("No results yet")
+        self.var_circ_stats.set("Run the pipeline to see circularity stats")
+        self.var_image.set("")
+        self.progress["value"] = 0
+        self._update_run_button()
+        self._refresh_metadata_targets()
+
+    def _save_settings(self):
+        if hasattr(self, "hpane"):
+            self._remember_pane_sizes()
+        data = {
+            **self._work_settings(),
+            "queue": self._queue_paths(),
+            "per_image_params": self._per_image_params,
+            "meta_fields": self.meta_fields,
+            "metadata": self.metadata,
+            "autosave_min": int(self.var_autosave_min.get()),
+            "recent_projects": self._recent,
+            "sections": {t: s.opened for t, s in self._sections.items()},
+            "sidebar_width": self._sidebar_width,
+            "panel_height": self._panel_height,
+            "sidebar_visible": self._sidebar_visible,
+            "panel_visible": self._panel_visible,
+        }
+        try:
+            SETTINGS_FILE.write_text(json.dumps(data, indent=2))
+        except OSError:
+            pass
+
+    def _load_settings(self):
+        if not SETTINGS_FILE.exists():
+            return
+        try:
+            data = json.loads(SETTINGS_FILE.read_text())
+        except (OSError, json.JSONDecodeError):
+            return
+        stored = data.get("per_image_params", {})
+        if isinstance(stored, dict):
+            self._per_image_params = {
+                str(k): v for k, v in stored.items() if isinstance(v, dict)
+            }
+        fields = data.get("meta_fields")
+        if isinstance(fields, list) and fields:
+            self.meta_fields = fields
+            self.metadata_panel.rebuild_fields()
+        meta = data.get("metadata", {})
+        if isinstance(meta, dict):
+            self.metadata = {str(k): v for k, v in meta.items() if isinstance(v, dict)}
+        for p in data.get("queue", []):
+            if Path(p).exists():
+                self._add_paths_to_queue([p], log=False)
+        self._apply_work_settings(data)
+
+        minutes = data.get("autosave_min", DEFAULT_AUTOSAVE_MIN)
+        self.var_autosave_min.set(minutes if minutes in AUTOSAVE_CHOICES
+                                  else DEFAULT_AUTOSAVE_MIN)
+        self._recent = [r for r in data.get("recent_projects", [])
+                        if isinstance(r, str)]
+        self._rebuild_recent_menu()
+        for title, opened in data.get("sections", {}).items():
+            if title in self._sections:
+                self._sections[title].set_open(bool(opened))
+        self._sidebar_width = int(data.get("sidebar_width", self._sidebar_width))
+        self._panel_height = int(data.get("panel_height", 190))
+        self._sidebar_visible = bool(data.get("sidebar_visible", True))
+        self._panel_visible = bool(data.get("panel_visible", True))
+
     def _on_close(self):
+        if not self._confirm_discard():
+            return
+        self._finish_saves()
+        RECOVERY_FILE.unlink(missing_ok=True)
         self._save_settings()
         self.destroy()
+

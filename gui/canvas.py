@@ -36,6 +36,9 @@ class ImageCanvas(ttk.Frame):
 
     def set_image(self, image_np: np.ndarray | None):
         if image_np is None:
+            self._image_np = None
+            self._photo = None
+            self.canvas.delete("all")
             return
         if image_np.ndim == 2:
             image_np = np.stack([image_np] * 3, axis=-1)
@@ -125,6 +128,7 @@ class EditCanvas(ImageCanvas):
       pan      - left-drag pans
       points   - LClick = positive SAM2 point, RClick = negative point
       brush    - LDrag = paint defect, RDrag = erase
+      erase    - LDrag = erase, RDrag = paint defect
       scan_roi - LDrag draws a rectangle; on release, scan-ROI worker is launched
     Middle-drag always pans; mouse-wheel always zooms.
     """
@@ -170,9 +174,9 @@ class EditCanvas(ImageCanvas):
         ix, iy = self.screen_to_image(event.x, event.y)
         if tool == "points":
             self.app.edit_add_point(ix, iy, positive=True)
-        elif tool == "brush":
+        elif tool in ("brush", "erase"):
             self.app.edit_stroke_begin()
-            self.app.edit_stroke(ix, iy, ix, iy, erase=False)
+            self.app.edit_stroke(ix, iy, ix, iy, erase=tool == "erase")
             self._last_paint = (ix, iy)
         elif tool == "scan_roi":
             self._roi_start = (event.x, event.y, ix, iy)
@@ -184,11 +188,12 @@ class EditCanvas(ImageCanvas):
         if tool == "pan":
             super()._on_drag(event)
             return
-        if tool == "brush":
+        if tool in ("brush", "erase"):
             ix, iy = self.screen_to_image(event.x, event.y)
             x0, y0 = self._last_paint or (ix, iy)
-            self.app.edit_stroke(x0, y0, ix, iy, erase=False)
+            self.app.edit_stroke(x0, y0, ix, iy, erase=tool == "erase")
             self._last_paint = (ix, iy)
+            self._draw_brush_cursor(event.x, event.y)
         elif tool == "scan_roi" and self._roi_start:
             self._redraw()
             sx0, sy0, _, _ = self._roi_start
@@ -221,17 +226,19 @@ class EditCanvas(ImageCanvas):
         ix, iy = self.screen_to_image(event.x, event.y)
         if tool == "points":
             self.app.edit_add_point(ix, iy, positive=False)
-        elif tool == "brush":
+        elif tool in ("brush", "erase"):
             self.app.edit_stroke_begin()
-            self.app.edit_stroke(ix, iy, ix, iy, erase=True)
+            self.app.edit_stroke(ix, iy, ix, iy, erase=tool == "brush")
             self._last_paint = (ix, iy)
 
     def _right_drag(self, event):
-        if self.app.edit_tool() == "brush" and self._image_np is not None:
+        tool = self.app.edit_tool()
+        if tool in ("brush", "erase") and self._image_np is not None:
             ix, iy = self.screen_to_image(event.x, event.y)
             x0, y0 = self._last_paint or (ix, iy)
-            self.app.edit_stroke(x0, y0, ix, iy, erase=True)
+            self.app.edit_stroke(x0, y0, ix, iy, erase=tool == "brush")
             self._last_paint = (ix, iy)
+            self._draw_brush_cursor(event.x, event.y)
 
     def _right_release(self, _event):
         self._last_paint = None
@@ -249,7 +256,7 @@ class EditCanvas(ImageCanvas):
     # ---- brush cursor ----
     def _on_mouse_move(self, event):
         tool = self.app.edit_tool()
-        if tool == "brush":
+        if tool in ("brush", "erase"):
             self._draw_brush_cursor(event.x, event.y)
         else:
             self._erase_cursor()
@@ -260,9 +267,10 @@ class EditCanvas(ImageCanvas):
     def _draw_brush_cursor(self, ex, ey):
         self._erase_cursor()
         r = max(1, self.app.var_brush_size.get() // 2) * self._zoom
+        color = C["sky"] if self.app.edit_tool() == "erase" else C["yellow"]
         self._cursor_id = self.canvas.create_oval(
             ex - r, ey - r, ex + r, ey + r,
-            outline=C["yellow"], width=1, dash=(3, 3), tags="cursor",
+            outline=color, width=1, dash=(3, 3), tags="cursor",
         )
 
     def _erase_cursor(self):

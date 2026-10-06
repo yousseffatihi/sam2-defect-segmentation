@@ -26,10 +26,12 @@ def process_image(
     log,
     progress,
     params_note: str = "",
+    metadata: dict | None = None,
 ) -> PipelineResult:
     """Full pipeline for ONE image; outputs go into an isolated per-image folder."""
     res = PipelineResult()
     res.params_note = params_note
+    res.metadata = dict(metadata or {})
     image_path = Path(image_path)
     res.image_path = str(image_path)
     res.image_name = image_path.name
@@ -97,6 +99,18 @@ def process_image(
     return res
 
 
+def render_overlay(image_rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Red-tinted defect overlay."""
+    overlay = image_rgb.copy()
+    red = np.zeros_like(image_rgb)
+    red[:, :, 0] = 255
+    mask_bool = mask > 0
+    overlay[mask_bool] = (
+        0.45 * image_rgb[mask_bool] + 0.55 * red[mask_bool]
+    ).astype(np.uint8)
+    return overlay
+
+
 def finalize_result(
     res: PipelineResult, params: PipelineParams, log, progress
 ):
@@ -108,14 +122,7 @@ def finalize_result(
     combined_mask = res.combined_mask
     image_path = Path(res.image_path)
 
-    overlay = res.image_rgb.copy()
-    red = np.zeros_like(res.image_rgb)
-    red[:, :, 0] = 255
-    mask_bool = combined_mask > 0
-    overlay[mask_bool] = (
-        0.45 * res.image_rgb[mask_bool] + 0.55 * red[mask_bool]
-    ).astype(np.uint8)
-    res.overlay = overlay
+    res.overlay = render_overlay(res.image_rgb, combined_mask)
 
     # Measurements
     progress(95, "Measuring defects...")
@@ -184,7 +191,8 @@ def finalize_result(
             Image.fromarray(arr).save(p)
             res.saved_files.append(str(p))
 
-        det_path = write_detections_table(out_dir, stem, detections, log=log)
+        det_path = write_detections_table(out_dir, stem, detections, log=log,
+                                          metadata=res.metadata)
         if det_path:
             res.saved_files.append(str(det_path))
 
@@ -215,6 +223,7 @@ def finalize_result(
                     "optical_density": res.optical_density,
                     "density_pct": res.density_pct,
                     "mean_sam2_score": res.mean_sam2_score,
+                    "metadata": res.metadata,
                 },
                 f,
                 indent=2,
@@ -241,27 +250,43 @@ def release_arrays(res: PipelineResult) -> bool:
     return True
 
 
-def restore_arrays(res: PipelineResult) -> bool:
-    """Reload arrays dropped by release_arrays(). Returns False if impossible."""
+def restore_arrays(res: PipelineResult, mask: np.ndarray | None = None) -> bool:
+    """Reload arrays dropped by release_arrays() (or never loaded, for a result
+    read from a project file).  The SAM2 mask comes from the saved outputs on
+    disk, or from `mask` when those are unavailable.  Returns False if
+    impossible."""
     if res.image_rgb is not None:
         return True
-    if not res.saved_files:
+    if not Path(res.image_path).exists():
         return False
-    out_dir = Path(res.saved_files[0]).parent
+
+    out_dir = Path(res.saved_files[0]).parent if res.saved_files else None
     stem = Path(res.image_path).stem
-    mask_path = out_dir / f"{stem}_sam2_mask.png"
-    if not mask_path.exists() or not Path(res.image_path).exists():
+    mask_path = out_dir / f"{stem}_sam2_mask.png" if out_dir else None
+    if mask_path is not None and mask_path.exists():
+        mask = np.array(Image.open(mask_path).convert("L"))
+    elif mask is None:
         return False
 
     res.image_rgb = np.array(Image.open(res.image_path).convert("RGB"))
-    res.combined_mask = np.array(Image.open(mask_path).convert("L"))
+    res.combined_mask = mask
     for name, suffix in (
         ("candidate_mask", "_opencv_candidate_mask.png"),
         ("boxes_preview", "_candidate_boxes.png"),
         ("overlay", "_sam2_overlay.png"),
     ):
-        p = out_dir / f"{stem}{suffix}"
-        setattr(res, name, np.array(Image.open(p)) if p.exists() else None)
+        p = out_dir / f"{stem}{suffix}" if out_dir else None
+        setattr(res, name, np.array(Image.open(p))
+                if p is not None and p.exists() else None)
+    if res.overlay is None:
+        res.overlay = render_overlay(res.image_rgb, mask)
+    if res.boxes_preview is None and res.boxes is not None and len(res.boxes):
+        preview = res.image_rgb.copy()
+        thickness = max(2, int(round(2 / (res.proc_scale or 1.0))))
+        for box in np.asarray(res.boxes):
+            x1, y1, x2, y2 = box.astype(int)
+            cv2.rectangle(preview, (x1, y1), (x2, y2), (0, 255, 0), thickness)
+        res.boxes_preview = preview
 
     # Detections no longer carry their label id, so match them back to the
     # connected components of the (lossless) saved mask by area + centroid.

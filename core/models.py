@@ -67,6 +67,7 @@ class PipelineResult:
     circularity_overlay: np.ndarray = None
     saved_files: list = field(default_factory=list)
     params_note: str = ""
+    metadata: dict = field(default_factory=dict)   # {column header: value}
     error: str = ""
 
     @property

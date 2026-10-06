@@ -22,3 +22,10 @@ OVERRIDABLE_PARAMS = (
     "min_area", "max_area", "bg_kernel_size", "padding",
     "min_dark_strength", "um_per_pixel", "max_side",
 )
+
+# Unsaved work of an untitled session is auto-saved here (deleted on clean exit).
+RECOVERY_FILE = Path.home() / ".sam2_defect_gui_recovery.sam2proj"
+
+AUTOSAVE_CHOICES = (0, 1, 2, 5, 10, 15, 30)   # minutes, 0 = off
+DEFAULT_AUTOSAVE_MIN = 5
+MAX_RECENT_PROJECTS = 8
