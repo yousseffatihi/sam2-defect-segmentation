@@ -67,9 +67,9 @@ class ProjectMixin:
         mask is copied."""
         base = target.parent
         queue = [
-            {"path": p, "status": self.queue_tree.item(item, "values")[0]}
-            for item in self.queue_tree.get_children()
-            for p in self.queue_tree.item(item, "tags")[:1]
+            {"path": self.queue_tree.item(item, "tags")[0],
+             "status": self.queue_tree.item(item, "values")[0]}
+            for item in self._image_items()
         ]
         jobs, results = [], []
         for i, (path, res) in enumerate(self._results_by_path.items()):
@@ -106,7 +106,7 @@ class ProjectMixin:
                 jobs.append((edit["mask"], _EDIT_KEY, self._edit_mask.copy()))
 
         paths = {q["path"] for q in queue} | set(self._results_by_path)
-        paths |= set(self.metadata) | set(self._per_image_params)
+        paths |= set(self.sample_override) | set(self._per_image_params)
         if self.var_image.get():
             paths.add(self.var_image.get())
         if edit:
@@ -121,13 +121,12 @@ class ProjectMixin:
             "queue": queue,
             "per_image_params": self._per_image_params,
             "meta_fields": self.meta_fields,
-            "metadata": self.metadata,
+            "sample_metadata": self.sample_meta,
+            "sample_override": self.sample_override,
             "results": results,
             "edit": edit,
             "ui": {
-                "selected": [self.queue_tree.item(i, "tags")[0]
-                             for i in self.queue_tree.selection()
-                             if self.queue_tree.item(i, "tags")],
+                "selected": self._selected_queue_paths(),
                 "tab": self.tabs.index("current") if self.tabs.tabs() else 0,
             },
         }
@@ -373,7 +372,13 @@ class ProjectMixin:
             self._per_image_params = {m(k): v for k, v in
                                       data.get("per_image_params", {}).items()}
             self.meta_fields = data.get("meta_fields") or default_fields()
-            self.metadata = {m(k): v for k, v in data.get("metadata", {}).items()}
+            self.sample_override = {m(k): v for k, v in
+                                    data.get("sample_override", {}).items()}
+            if "sample_metadata" in data:
+                self.sample_meta = dict(data["sample_metadata"])
+            else:                         # version 1: metadata per image path
+                self._migrate_path_metadata(
+                    {m(k): v for k, v in data.get("metadata", {}).items()})
             self.metadata_panel.rebuild_fields()
 
             for r in data.get("results", []):

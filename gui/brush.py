@@ -20,6 +20,7 @@ def stamp_rough_circle(mask, x, y, radius, roughness, value, rng):
 
 def paint_stroke(mask, x0, y0, x1, y1, radius, roughness, erase, rng):
     value = 0 if erase else 255
+    radius = min(max(1.0, float(radius)), 16000.0)   # cv2 thickness <= 32767
     if roughness <= 0.01:
         cv2.line(
             mask,

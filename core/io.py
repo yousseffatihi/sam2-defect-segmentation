@@ -86,14 +86,59 @@ def _circularity_stats(detections) -> list:
     return [circs[0], circs[-1], median, mean, std]
 
 
+def _sample_rows(results, sample_of, meta_headers, metadata, um) -> tuple:
+    """'Samples' sheet: one row per sample, its images pooled."""
+    groups: dict[str, list] = {}
+    for r in results:
+        groups.setdefault(sample_of(r), []).append(r)
+
+    headers = ["Sample", *meta_headers, "Images", "Images OK", "Image Names",
+               "Total Img_area", "Defect Count", "Sum of Defected Areas (px)"]
+    if um > 0:
+        headers.append("Sum of Defected Areas (µm²)")
+    headers += [
+        "Pooled Optical Density (%)", "Mean Optical Density (%)",
+        "Std Optical Density (%)",
+        "Min Circularity", "Max Circularity", "Median Circularity",
+        "Mean Circularity", "Std Circularity",
+    ]
+    rows = []
+    for sample, rs in groups.items():
+        ok = [r for r in rs if not r.error]
+        m = next((metadata[r.image_path] for r in rs if r.image_path in metadata), {})
+        area = sum(r.image_w * r.image_h for r in ok)
+        defect = sum(r.sum_area_px for r in ok)
+        ods = [r.density_pct for r in ok]
+        mean_od = sum(ods) / len(ods) if ods else ""
+        std_od = ((sum((o - mean_od) ** 2 for o in ods) / (len(ods) - 1)) ** 0.5
+                  if len(ods) > 1 else "")
+        row = [sample, *[m.get(k, "") for k in meta_headers], len(rs), len(ok),
+               ", ".join(r.image_name for r in rs), area,
+               sum(len(r.detections) for r in ok), defect]
+        if um > 0:
+            row.append(defect * um * um)
+        circ = (_circularity_stats([d for r in ok for d in r.detections])
+                if ok else [""] * 5)          # no processed image: no numbers
+        row += [defect / area * 100 if area else "", mean_od, std_od, *circ]
+        rows.append(row)
+    return headers, rows
+
+
 def write_batch_xlsx(output_dir: str, results, params, log,
-                     metadata: dict | None = None) -> Path | None:
+                     metadata: dict | None = None,
+                     samples: dict | None = None) -> Path | None:
     """`metadata` maps image path -> {column header: value}; those columns
-    are inserted right after the image name in the Results/Details sheets."""
+    are inserted right after the image name in the Results/Details sheets.
+    `samples` maps image path -> sample name (default: the file stem); it
+    adds a Sample column and a 'Samples' sheet pooling each sample's images."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     metadata = metadata or {}
+    samples = samples or {}
+
+    def sample_of(r):
+        return samples.get(r.image_path) or Path(r.image_name).stem
     meta_headers: list = []
     for r in results:
         for k in metadata.get(r.image_path, {}):
@@ -105,22 +150,23 @@ def write_batch_xlsx(output_dir: str, results, params, log,
         return [m.get(k, "") for k in meta_headers]
 
     main_headers = [
-        "Image ID/Name", *meta_headers, "Img_w", "Img_h", "Img_area",
+        "Image ID/Name", "Sample", *meta_headers, "Img_w", "Img_h", "Img_area",
         "Sum of Defected Areas (px)", "Optical Density",
     ]
     main_rows = []
     for r in results:
         if r.error:
-            main_rows.append([r.image_name, *meta_cells(r), "", "", "", "", ""])
+            main_rows.append([r.image_name, sample_of(r), *meta_cells(r),
+                              "", "", "", "", ""])
         else:
             main_rows.append([
-                r.image_name, *meta_cells(r), r.image_w, r.image_h,
+                r.image_name, sample_of(r), *meta_cells(r), r.image_w, r.image_h,
                 r.image_w * r.image_h, r.sum_area_px, r.optical_density,
             ])
 
     um = params.um_per_pixel
     detail_headers = [
-        "Image ID/Name", *meta_headers, "Img_w", "Img_h", "Img_area",
+        "Image ID/Name", "Sample", *meta_headers, "Img_w", "Img_h", "Img_area",
         "Defect Count", "Sum of Defected Areas (px)",
     ]
     if um > 0:
@@ -137,14 +183,14 @@ def write_batch_xlsx(output_dir: str, results, params, log,
     for r in results:
         if r.error:
             row = (
-                [r.image_name, *meta_cells(r)]
-                + [""] * (len(detail_headers) - 2 - len(meta_headers))
+                [r.image_name, sample_of(r), *meta_cells(r)]
+                + [""] * (len(detail_headers) - 3 - len(meta_headers))
                 + [f"ERROR: {r.error}"]
             )
         else:
             circ_stats = _circularity_stats(r.detections)
             row = [
-                r.image_name, *meta_cells(r), r.image_w, r.image_h,
+                r.image_name, sample_of(r), *meta_cells(r), r.image_w, r.image_h,
                 r.image_w * r.image_h, len(r.detections), r.sum_area_px,
             ]
             if um > 0:
@@ -163,9 +209,9 @@ def write_batch_xlsx(output_dir: str, results, params, log,
             for k in d:
                 if k not in det_keys:
                     det_keys.append(k)
-    pore_headers = ["Image ID/Name"] + det_keys
+    pore_headers = ["Image ID/Name", "Sample"] + det_keys
     pore_rows = [
-        [r.image_name] + [d.get(k, "") for k in det_keys]
+        [r.image_name, sample_of(r)] + [d.get(k, "") for k in det_keys]
         for r in results if not r.error
         for d in r.detections
     ]
@@ -174,6 +220,8 @@ def write_batch_xlsx(output_dir: str, results, params, log,
         out_dir / "batch_results.xlsx",
         {
             "Results": (main_headers, main_rows),
+            "Samples": _sample_rows(results, sample_of, meta_headers,
+                                    metadata, um),
             "Details": (detail_headers, detail_rows),
             "All Detections": (pore_headers, pore_rows),
         },

@@ -188,8 +188,15 @@ class OptionsBar(ttk.Frame):
         a = self.app
         f = ttk.Frame(self._ctx)
         ttk.Label(f, text="Size").pack(side="left")
-        ttk.Spinbox(f, textvariable=a.var_brush_size, from_=2, to=300,
-                    width=5).pack(side="left", padx=(4, 0))
+        sb = ttk.Spinbox(f, textvariable=a.var_brush_size, from_=2, to=1000,
+                         width=5)
+        sb.pack(side="left", padx=(4, 0))
+
+        def clamp(_e=None):
+            a.var_brush_size.set(a.brush_size())
+        # snap typed values back into range when the box loses focus / Enter
+        sb.bind("<FocusOut>", clamp)
+        sb.bind("<Return>", clamp)
         ttk.Label(f, text="px").pack(side="left", padx=(2, 12))
         ttk.Label(f, text="Roughness").pack(side="left")
         ttk.Spinbox(f, textvariable=a.var_brush_rough, from_=0, to=100,

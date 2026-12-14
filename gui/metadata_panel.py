@@ -1,8 +1,7 @@
-"""Sidebar panel for per-image process metadata."""
+"""Sidebar panel for per-sample process metadata."""
 from __future__ import annotations
 
 import tkinter as tk
-from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from core.constants import APP_TITLE
@@ -12,9 +11,10 @@ from .theme import C
 
 
 class MetadataPanel(ttk.Frame):
-    """Edits metadata of the current target image(s).
+    """Edits metadata of the current target sample(s); every image of a
+    sample shares it.
 
-    With several queue images selected, typing in a field sets it on all of
+    With several samples selected, typing in a field sets it on all of
     them; fields whose values differ between them show as 'mixed'.
     """
 
@@ -37,7 +37,7 @@ class MetadataPanel(ttk.Frame):
 
         row = ttk.Frame(self)
         row.pack(fill="x", pady=(8, 0))
-        ttk.Button(row, text="Copy to all images",
+        ttk.Button(row, text="Copy to all samples",
                    command=self._copy_to_all).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="Clear", command=self._clear).pack(
             side="left", padx=(4, 0))
@@ -74,24 +74,27 @@ class MetadataPanel(ttk.Frame):
             self._mixed[f["key"]] = mixed
         self.load_targets(self._targets)
 
-    def load_targets(self, paths: list[str]):
-        self._targets = [p for p in paths if p]
+    def load_targets(self, samples: list[str]):
+        self._targets = [s for s in samples if s]
         n = len(self._targets)
         if n == 0:
             self.lbl_target.configure(
-                text="Select image(s) in the queue (or pick an image) "
-                     "to edit their metadata.")
+                text="Select a sample or image in the queue (or pick an image) "
+                     "to edit its sample's metadata.")
         elif n == 1:
-            self.lbl_target.configure(text=f"Image: {Path(self._targets[0]).name}")
+            k = len(self.app.sample_images(self._targets[0]))
+            self.lbl_target.configure(
+                text=f"Sample: {self._targets[0]}"
+                     + (f"  ({k} image{'s' if k != 1 else ''})" if k else ""))
         else:
             self.lbl_target.configure(
-                text=f"{n} images selected - edits apply to all of them.")
+                text=f"{n} samples selected - edits apply to all of them.")
 
         self._loading = True
         try:
             for key, var in self._vars.items():
-                vals = {format_value(self.app.metadata.get(p, {}).get(key))
-                        for p in self._targets}
+                vals = {format_value(self.app.sample_meta.get(s, {}).get(key))
+                        for s in self._targets}
                 var.set(vals.pop() if len(vals) == 1 else "")
                 self._mixed[key].configure(text="mixed" if len(vals) > 1 else "")
                 self._entries[key].configure(
@@ -126,23 +129,23 @@ class MetadataPanel(ttk.Frame):
 
     def _copy_to_all(self):
         vals = self._current_values()
-        paths = self.app.all_image_paths()
+        samples = list(self.app.all_samples())
         if not vals:
             messagebox.showinfo(APP_TITLE, "Fill in at least one field first.")
             return
-        if not paths:
+        if not samples:
             messagebox.showinfo(APP_TITLE, "There are no images in the queue.")
             return
         labels = {f["key"]: f["label"] for f in self.app.meta_fields}
         if not messagebox.askyesno(
             APP_TITLE,
-            f"Set these values on all {len(paths)} image(s)?\n\n"
+            f"Set these values on all {len(samples)} sample(s)?\n\n"
             + "\n".join(f"{labels.get(k, k)} = {format_value(v)}"
                         for k, v in vals.items()),
             parent=self,
         ):
             return
-        self.app.set_metadata(paths, vals)
+        self.app.set_metadata(samples, vals)
         self.load_targets(self._targets)
 
     def _clear(self):
@@ -150,7 +153,7 @@ class MetadataPanel(ttk.Frame):
             return
         if not messagebox.askyesno(
             APP_TITLE,
-            f"Clear all metadata of {len(self._targets)} image(s)?", parent=self,
+            f"Clear all metadata of {len(self._targets)} sample(s)?", parent=self,
         ):
             return
         self.app.set_metadata(self._targets,
@@ -158,8 +161,8 @@ class MetadataPanel(ttk.Frame):
         self.load_targets(self._targets)
 
     def _import(self):
-        paths = self.app.all_image_paths()
-        if not paths:
+        samples = self.app.all_samples()
+        if not samples:
             messagebox.showinfo(APP_TITLE, "Add images to the queue first.")
             return
         fp = filedialog.askopenfilename(
@@ -170,7 +173,7 @@ class MetadataPanel(ttk.Frame):
         if not fp:
             return
         try:
-            found, report = import_table(fp, self.app.meta_fields, paths)
+            found, report = import_table(fp, self.app.meta_fields, samples)
         except Exception as e:  # noqa: BLE001 - show any parse error to the user
             messagebox.showerror(APP_TITLE, f"Could not read the file:\n{e}")
             return
@@ -183,8 +186,8 @@ class MetadataPanel(ttk.Frame):
             APP_TITLE, "\n".join(report) + "\n\nApply these values?", parent=self,
         ):
             return
-        for p, vals in found.items():
-            self.app.set_metadata([p], vals)
+        for smp, vals in found.items():
+            self.app.set_metadata([smp], vals)
         self.load_targets(self._targets)
 
     def _edit_fields(self):

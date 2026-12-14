@@ -20,7 +20,7 @@ import numpy as np
 from .models import PipelineResult
 
 PROJECT_EXT = ".sam2proj"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2       # 2: samples (metadata per sample)
 
 # Scalar result fields stored in project.json (arrays are dropped).
 _RESULT_FIELDS = (

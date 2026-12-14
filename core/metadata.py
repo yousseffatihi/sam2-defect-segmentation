@@ -98,12 +98,13 @@ def _read_rows(path: Path) -> list[list]:
     return [row for row in csv.reader(text.splitlines(), dialect)]
 
 
-def import_table(path: str | Path, fields: list[dict], image_paths: list[str]):
+def import_table(path: str | Path, fields: list[dict], samples: dict):
     """Read metadata from an .xlsx/.csv table.
 
-    Rows are matched to images by file name (with or without extension);
-    columns are matched to fields by label, key or a common abbreviation.
-    Returns ({image_path: {key: value}}, report lines).
+    `samples` is {sample name: [image paths]}.  Rows are matched to samples
+    by sample name, or by the file name of one of its images (with or
+    without extension); columns are matched to fields by label, key or a
+    common abbreviation.  Returns ({sample: {key: value}}, report lines).
     """
     rows = [r for r in _read_rows(Path(path))
             if any(c not in (None, "") for c in r)]
@@ -126,17 +127,22 @@ def import_table(path: str | Path, fields: list[dict], image_paths: list[str]):
                 break
 
     lookup: dict[str, str] = {}
-    for p in image_paths:
-        lookup.setdefault(Path(p).name.lower(), p)
-        lookup.setdefault(Path(p).stem.lower(), p)
+    for smp in samples:                  # sample names take precedence
+        lookup.setdefault(str(smp).lower(), smp)
+    for smp, paths in samples.items():
+        for p in paths:
+            lookup.setdefault(Path(p).name.lower(), smp)
+            lookup.setdefault(Path(p).stem.lower(), smp)
 
     out: dict[str, dict] = {}
-    unmatched = []
+    unmatched, conflicts = [], set()
     for r in rows[1:]:
         cell = str(r[img_col]).strip() if img_col < len(r) and r[img_col] is not None else ""
         if not cell:
             continue
-        key = cell.lower()
+        if isinstance(r[img_col], float) and r[img_col].is_integer():
+            cell = str(int(r[img_col]))           # Excel number 13.0 -> "13"
+        key = " ".join(cell.lower().split())
         p = lookup.get(key) or lookup.get(Path(key).stem)
         if p is None:
             unmatched.append(cell)
@@ -147,19 +153,26 @@ def import_table(path: str | Path, fields: list[dict], image_paths: list[str]):
             if v is not None:
                 vals[k] = v
         if vals:
-            out[p] = vals
+            prev = out.setdefault(p, {})
+            if any(k in prev and prev[k] != v for k, v in vals.items()):
+                conflicts.add(p)
+            prev.update(vals)
 
     labels = {f["key"]: f["label"] for f in fields}
     report = [
         f"Image column: '{rows[0][img_col]}'",
         "Matched columns: " + (", ".join(
             f"{labels[k]} <- '{rows[0][i]}'" for k, i in col_for.items()) or "none"),
-        f"Images matched: {len(out)} of {len(image_paths)}",
+        f"Samples matched: {len(out)} of {len(samples)}",
     ]
     missing = [labels[f["key"]] for f in fields if f["key"] not in col_for]
     if missing:
         report.append("No column found for: " + ", ".join(missing))
     if unmatched:
-        report.append(f"{len(unmatched)} row(s) matched no image, e.g. "
+        report.append(f"{len(unmatched)} row(s) matched no sample, e.g. "
                       + ", ".join(unmatched[:3]))
+    if conflicts:
+        report.append("Several rows with different values for: "
+                      + ", ".join(sorted(map(str, conflicts)))
+                      + " (the last row was used)")
     return out, report

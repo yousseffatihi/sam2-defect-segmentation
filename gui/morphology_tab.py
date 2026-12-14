@@ -191,7 +191,7 @@ class MorphologyTab(ttk.Frame):
                 return
             path = Path(out) / "batch_results.xlsx"
             regenerate = (out, list(results), app._collect_params(),
-                          app._metadata_columns(paths))
+                          app._export_info(paths))
 
         lock = lock_file_for(path)
         if lock and not messagebox.askyesno(
@@ -215,10 +215,11 @@ class MorphologyTab(ttk.Frame):
         try:
             if regenerate:
                 from core.io import write_batch_xlsx
-                out, results, params, meta = regenerate
+                out, results, params, info = regenerate
                 app._progress_ts(1, "Writing batch_results.xlsx from current results...")
                 written = write_batch_xlsx(out, results, params, app._log_ts,
-                                           metadata=meta)
+                                           metadata=info["meta"],
+                                           samples=info["samples"])
                 if written is None:
                     raise MorphologyError("Could not write batch_results.xlsx "
                                           "(is openpyxl installed?).")
@@ -245,7 +246,9 @@ class MorphologyTab(ttk.Frame):
     def on_done(self, res, fig):
         self.btn_run.configure(state="normal")
         prep = res["prep"]
-        msg = (f"{prep['n']} pores analysed in {len(res['image_names'])} image(s)  -  "
+        ns = len(res["sample_names"])
+        msg = (f"{prep['n']} pores analysed in {len(res['image_names'])} image(s)"
+               + (f" of {ns} samples" if ns else "") + "  -  "
                f"K-means k={res['kmeans']['k']}, GMM k={res['gmm']['k']}.   "
                f"Saved: {res['xlsx_path']}  +  {Path(res['png_path']).name}")
         if res["notes"]:
@@ -284,6 +287,16 @@ class MorphologyTab(ttk.Frame):
         b = node("", "Batch (all pores)", open_=True)
         stat_rows(b, res["batch_stats"])
 
+        if res["sample_names"]:
+            s_root = node("", f"Per sample ({len(res['sample_names'])})", open_=True)
+            for sn in res["sample_names"]:
+                info = res["sample_info"][sn]
+                txt = f"{info['n_images']} image(s)"
+                if info["od_pct"] is not None:
+                    txt += f", pooled OD {info['od_pct']:.2f}%"
+                stat_rows(node(s_root, sn, ["", "", "", "", "", "", txt]),
+                          res["sample_stats"][sn])
+
         im_root = node("", f"Per image ({len(res['image_names'])})")
         for im in res["image_names"]:
             stat_rows(node(im_root, im), res["image_stats"][im])
@@ -301,6 +314,16 @@ class MorphologyTab(ttk.Frame):
                     info += f", {c['n_uncertain']} uncertain"
                 stat_rows(node(m, c["class"], [c["n"], "", "", "", "", "", info]),
                           c["stats"])
+            if blk["per_sample"]:
+                per = node(m, "Per sample: pores / area share by class")
+                for r in blk["per_sample"]:
+                    info = "   ".join(
+                        f"{nm}: {r[f'n_{nm}']} ({r[f'area_share_{nm}'] * 100:.0f}%)"
+                        for nm in blk["names"])
+                    od = (f"OD {r['od_pct']:.2f}%  "
+                          if r["od_pct"] is not None else "")
+                    node(per, r["sample"], [r["n_pores"], "", "", "", "", "",
+                                            od + info])
             per = node(m, "Per image: pores / area share by class")
             for r in blk["per_image"]:
                 info = "   ".join(

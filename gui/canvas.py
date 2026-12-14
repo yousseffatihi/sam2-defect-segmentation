@@ -287,7 +287,7 @@ class EditCanvas(ImageCanvas):
 
     def _draw_brush_cursor(self, ex, ey):
         self._erase_cursor()
-        r = max(1, self.app.var_brush_size.get() // 2) * self._zoom
+        r = max(1, self.app.brush_size() // 2) * self._zoom
         color = C["sky"] if self.app.edit_tool() == "erase" else C["yellow"]
         self._cursor_id = self.canvas.create_oval(
             ex - r, ey - r, ex + r, ey + r,

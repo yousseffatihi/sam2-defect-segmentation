@@ -101,7 +101,8 @@ def _num(v):
 # Reading
 # ---------------------------------------------------------------------------
 def read_batch_xlsx(path: Path) -> dict:
-    """Pores of 'All Detections' + per-image size / optical density."""
+    """Pores of 'All Detections' + per-image size / optical density / sample.
+    Workbooks without a Sample column treat every image as its own sample."""
     from openpyxl import load_workbook
     try:
         wb = load_workbook(path, read_only=True, data_only=True)
@@ -126,8 +127,11 @@ def read_batch_xlsx(path: Path) -> dict:
             circ = _num(r[h["circularity"]])
             if name is None or area is None or circ is None:
                 continue
+            smp = r[h["Sample"]] if "Sample" in h and h["Sample"] < len(r) else None
             pores.append({
-                "row": r_i, "image": str(name), "area_px": area,
+                "row": r_i, "image": str(name),
+                "sample": str(smp) if smp not in (None, "") else str(name),
+                "area_px": area,
                 "circularity_raw": circ,
                 "perimeter_px": _num(r[h["perimeter_px"]]),
                 "cx": _num(r[h["center_x_px"]]) if "center_x_px" in h else None,
@@ -149,6 +153,8 @@ def read_batch_xlsx(path: Path) -> dict:
                 if name is None:
                     continue
                 d = images.setdefault(str(name), {})
+                if "Sample" in sh and r[sh["Sample"]] not in (None, ""):
+                    d.setdefault("sample", str(r[sh["Sample"]]))
                 if "Img_w" in sh and d.get("w") is None:
                     d["w"] = _num(r[sh["Img_w"]])
                     d["h"] = _num(r[sh["Img_h"]]) if "Img_h" in sh else None
@@ -223,6 +229,25 @@ def analyse(data: dict, s: MorphSettings, progress=lambda pct, text: None) -> di
     X = sc.transform(feats)
     image_names = list(dict.fromkeys(img))          # file order
     n_img = len(image_names)
+    smp = np.array([p["sample"] for p in kept], dtype=object)
+    # Per-sample output only when some sample has several images; otherwise
+    # it would just repeat the per-image numbers.
+    sample_names = list(dict.fromkeys(smp))
+    if len(sample_names) == n_img:
+        sample_names = []
+    sample_info = {}
+    for sn in sample_names:
+        ims = [im for im, d in images.items() if d.get("sample", im) == sn]
+        sized = [images[im] for im in ims
+                 if images[im].get("w") and images[im].get("h")
+                 and images[im].get("od_pct") is not None]
+        tot = sum(d["w"] * d["h"] for d in sized)
+        sample_info[sn] = {
+            "n_images": len(ims) or len(set(img[smp == sn])),
+            # pooled: total defect area / total image area of the sample
+            "od_pct": (sum(d["od_pct"] * d["w"] * d["h"] for d in sized) / tot
+                       if tot and len(sized) == len(ims) else None),
+        }
     n_unique = len(np.unique(X, axis=0))
     if n_img == 1:
         notes.append("Single image: GMM k is chosen by BIC and the "
@@ -341,6 +366,16 @@ def analyse(data: dict, s: MorphSettings, progress=lambda pct, text: None) -> di
                 r[f"n_{nm}"] = int(msk.sum())
                 r[f"area_share_{nm}"] = float(area[msk].sum() / a_im) if a_im else 0.0
             per_image.append(r)
+        per_sample = []
+        for sn in sample_names:
+            s_m = smp == sn
+            r = {"sample": sn, **sample_info[sn], "n_pores": int(s_m.sum())}
+            a_s = area[s_m].sum()
+            for nm in names:
+                msk = s_m & (classes == nm)
+                r[f"n_{nm}"] = int(msk.sum())
+                r[f"area_share_{nm}"] = float(area[msk].sum() / a_s) if a_s else 0.0
+            per_sample.append(r)
         corr = None
         irr = names[-1]
         ods = [r["od_pct"] for r in per_image]
@@ -353,7 +388,8 @@ def analyse(data: dict, s: MorphSettings, progress=lambda pct, text: None) -> di
             else:
                 corr = {"x": f"n_{irr}", "rho": None, "p": None, "n_images": n_img,
                         "why": "constant values"}
-        return {"summary": summary, "per_image": per_image, "spearman": corr}
+        return {"summary": summary, "per_image": per_image,
+                "per_sample": per_sample, "spearman": corr}
 
     kmeans = {"k": k_km, "names": km_names, **model_block(km_class, km_names)}
     gmm_res = {
@@ -366,16 +402,20 @@ def analyse(data: dict, s: MorphSettings, progress=lambda pct, text: None) -> di
         "name_of": name_of, "scale": sc.scale_,
     }
     per_image_stats = {im: stats_of(img == im) for im in image_names}
+    per_sample_stats = {sn: stats_of(smp == sn) for sn in sample_names}
 
     return {
         "prep": prep, "notes": notes,
         "pores": {"row": np.array([p["row"] for p in kept]), "image": img,
-                  "area": area, "circ": circ, "perim": perim, "logA": logA,
+                  "sample": smp, "area": area, "circ": circ, "perim": perim, "logA": logA,
                   "km_class": km_class, "gmm_class": gmm_class, "conf": conf,
                   "probs": probs},
         "batch_stats": stats_of(all_mask),
         "image_stats": per_image_stats,
         "image_names": image_names,
+        "sample_stats": per_sample_stats,
+        "sample_names": sample_names,
+        "sample_info": sample_info,
         "kmeans": kmeans, "gmm": gmm_res,
         "selection": {"silhouette": sil, "bic": bic, "loio": loio},
     }
@@ -401,6 +441,8 @@ def stats_rows(res: dict) -> list[list]:
                          d["median"], d["mean"], d["std"]])
 
     add("Batch", "all pores", res["batch_stats"])
+    for sn in res["sample_names"]:
+        add("Sample", sn, res["sample_stats"][sn])
     for im in res["image_names"]:
         add("Image", im, res["image_stats"][im])
     for key, label in (("kmeans", "K-means"), ("gmm", "GMM")):
@@ -447,6 +489,17 @@ def _cluster_sheet(ws, block, bold, gmm_extra=False):
             + [p[f"n_{nm}"] for nm in names]
             + [p[f"area_share_{nm}"] for nm in names] for p in block["per_image"]]
     r = _write_table(ws, r + 1, header, rows, bold)
+
+    if block["per_sample"]:
+        ws.cell(r, 1, "Per sample (all images of the sample pooled)").font = bold
+        header = (["Sample", "Images", "Pooled Optical Density (%)", "n pores"]
+                  + [f"n {nm}" for nm in names]
+                  + [f"area share {nm}" for nm in names])
+        rows = [[p["sample"], p["n_images"], p["od_pct"], p["n_pores"]]
+                + [p[f"n_{nm}"] for nm in names]
+                + [p[f"area_share_{nm}"] for nm in names]
+                for p in block["per_sample"]]
+        r = _write_table(ws, r + 1, header, rows, bold)
 
     sp = block["spearman"]
     ws.cell(r, 1, "Spearman correlation").font = bold
@@ -505,6 +558,7 @@ def write_excel(path: Path, res: dict) -> Path:
         ["Dropped: touching image border", prep["n_border"]],
         ["Analysed", prep["n"]],
         ["Images", len(res["image_names"])],
+        ["Samples", len(res["sample_names"]) or len(res["image_names"])],
     ], bold)
     if res["notes"]:
         ws.cell(r, 1, "Notes").font = bold
@@ -642,9 +696,11 @@ def build_figure(res: dict):
                                                for k, b in sel["bic"].items()),
                transform=C.transAxes, ha="right", va="bottom", fontsize=7.5, color=INK2)
 
-    # D: per-image area share by GMM class (sorted by optical density)
+    # D: area share by GMM class per sample (per image when every sample has
+    # one image), sorted by optical density
     D = ax[1, 1]
-    rows = list(G["per_image"])
+    by_sample = bool(G["per_sample"])
+    rows = list(G["per_sample"] if by_sample else G["per_image"])
     if all(r["od_pct"] is not None for r in rows):
         rows.sort(key=lambda r: r["od_pct"])
     yy = np.arange(len(rows))
@@ -656,13 +712,15 @@ def build_figure(res: dict):
         left += v
     D.set_yticks(yy)
     D.set_yticklabels([
-        f"{Path(r['image']).stem}" + (f"  ({r['od_pct']:.2f}%)"
-                                     if r["od_pct"] is not None else "")
+        (f"{r['sample']} (n={r['n_images']})" if by_sample
+         else f"{Path(r['image']).stem}")
+        + (f"  ({r['od_pct']:.2f}%)" if r["od_pct"] is not None else "")
         for r in rows], fontsize=7.5)
     D.set_xlim(0, 100)
-    D.set_xlabel("Share of the image's pore area (%)", color=INK2)
+    D.set_xlabel(f"Share of the {'sample' if by_sample else 'image'}'s "
+                 "pore area (%)", color=INK2)
     D.grid(axis="y", visible=False)
-    title(D, "D  Pore area by GMM class, per image")
+    title(D, f"D  Pore area by GMM class, per {'sample' if by_sample else 'image'}")
     D.legend(frameon=False, ncol=len(names), loc="upper center",
              bbox_to_anchor=(0.5, -0.12), fontsize=8)
     sp = G["spearman"]

@@ -4,13 +4,14 @@ from __future__ import annotations
 import dataclasses
 import gc
 import json
+import bisect
 import queue
 import threading
 import traceback
 from pathlib import Path
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import cv2
 import numpy as np
@@ -32,6 +33,7 @@ from core.pipeline import (
     finalize_result, process_image, release_arrays,
 )
 from core.sam2_engine import Sam2Engine
+from core.samples import auto_sample, group_by_sample, natural_key
 
 from gui.analysis_canvas import AnalysisCanvas
 from gui.brush import paint_stroke
@@ -53,6 +55,8 @@ IMAGE_FILETYPES = [
     ("All files", "*"),
 ]
 
+
+BRUSH_MIN, BRUSH_MAX = 2, 1000      # px; OpenCV caps line thickness at 32767
 
 # Widgets that consume plain-letter keys themselves (no tool shortcuts there).
 _TEXT_INPUT_CLASSES = {"TEntry", "Entry", "TSpinbox", "Spinbox", "Text",
@@ -77,9 +81,12 @@ class App(ProjectMixin, tk.Tk):
         self._engine_key: tuple | None = None
         self._loading_override = False
 
-        # per-image process metadata
+        # Images are grouped into samples (see core.samples); process
+        # metadata belongs to a sample and is shared by all its images.
         self.meta_fields: list[dict] = default_fields()
-        self.metadata: dict[str, dict] = {}
+        self.sample_meta: dict[str, dict] = {}       # sample -> {key: value}
+        self.sample_override: dict[str, str] = {}   # path -> manual sample
+        self._sample_iids: dict[str, str] = {}      # sample -> queue row
 
         # manual edit session
         self._edit_result: PipelineResult | None = None
@@ -159,7 +166,7 @@ class App(ProjectMixin, tk.Tk):
 
         # edit tools
         self.var_tool = tk.StringVar(value="pan")
-        self.var_brush_size = tk.IntVar(value=15)
+        self.var_brush_size = tk.IntVar(value=15)          # see brush_size()
         self.var_brush_rough = tk.IntVar(value=0)
         self.var_scan_sensitivity = tk.DoubleVar(value=0.35)
         self.var_edit_info = tk.StringVar(value="")
@@ -314,7 +321,7 @@ class App(ProjectMixin, tk.Tk):
         self._build_files_section(section("Files"))
         self._build_compute_section(section("Compute", opened=False))
         self._build_params_section(section("Detection Parameters"))
-        self.metadata_panel = MetadataPanel(section("Image Metadata"), self)
+        self.metadata_panel = MetadataPanel(section("Sample Metadata"), self)
         self.metadata_panel.pack(fill="x")
         sum_body = section("Summary")
         lbl = ttk.Label(sum_body, textvariable=self.var_summary,
@@ -555,13 +562,19 @@ class App(ProjectMixin, tk.Tk):
         self.bind("<KeyPress-bracketleft>", guarded(lambda: self._nudge_brush(-1)))
         self.bind("<KeyPress-bracketright>", guarded(lambda: self._nudge_brush(1)))
 
-    def _nudge_brush(self, direction):
+    def brush_size(self) -> int:
+        """Brush diameter in px, clamped to the allowed range (the box accepts
+        any typed text, e.g. empty or 100000, which OpenCV would reject)."""
         try:
-            size = int(self.var_brush_size.get())
+            size = int(float(self.var_brush_size.get()))
         except (tk.TclError, ValueError):
-            size = 15
+            return 15
+        return max(BRUSH_MIN, min(BRUSH_MAX, size))
+
+    def _nudge_brush(self, direction):
+        size = self.brush_size()
         step = max(1, size // 5)
-        self.var_brush_size.set(max(2, min(300, size + direction * step)))
+        self.var_brush_size.set(max(BRUSH_MIN, min(BRUSH_MAX, size + direction * step)))
 
     def _watch_vars_for_changes(self):
         for var in (
@@ -592,6 +605,14 @@ class App(ProjectMixin, tk.Tk):
         ttk.Button(row2, text="Clear queue",
                    command=self._clear_queue).pack(side="left", fill="x", expand=True,
                                                     padx=(4, 0))
+        row_s = ttk.Frame(parent)
+        row_s.pack(fill="x", pady=(4, 0))
+        ttk.Button(row_s, text="Set sample...",
+                   command=self._set_sample_selected).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row_s, text="Auto samples",
+                   command=self._auto_samples_selected).pack(
+            side="left", fill="x", expand=True, padx=(4, 0))
         row3 = ttk.Frame(parent)
         row3.pack(fill="x", pady=(4, 4))
         ttk.Button(row3, text="Re-run selected (custom params)",
@@ -604,9 +625,9 @@ class App(ProjectMixin, tk.Tk):
         qframe.pack(fill="x")
         self.queue_tree = ttk.Treeview(
             qframe, columns=("status", "params", "meta"),
-            show="tree headings", height=6, selectmode="extended",
+            show="tree headings", height=10, selectmode="extended",
         )
-        self.queue_tree.heading("#0", text="Image")
+        self.queue_tree.heading("#0", text="Sample / image")
         self.queue_tree.heading("status", text="Status")
         self.queue_tree.heading("params", text="Params")
         self.queue_tree.heading("meta", text="Meta")
@@ -619,15 +640,18 @@ class App(ProjectMixin, tk.Tk):
         self.queue_tree.pack(side="left", fill="both", expand=True)
         qs.pack(side="right", fill="y")
         self.queue_tree.bind("<<TreeviewSelect>>", self._on_queue_select)
-        ttk.Label(parent, style="Dim.TLabel",
-                  text="Ctrl/Shift-click to select several images "
-                       "(e.g. to set their metadata together).").pack(
-            anchor="w", pady=(2, 0))
+        lbl = ttk.Label(parent, style="Dim.TLabel", justify="left",
+                        text="Images are grouped into samples by file name "
+                             "(\"13 1\", \"13 2\" -> 13; \"13 5x\" -> 13 5x). "
+                             "Metadata is set per sample.")
+        lbl.pack(anchor="w", pady=(2, 0))
+        self._wrap_labels.append(lbl)
 
         # Tag colors for queue rows
         self.queue_tree.tag_configure("ok", foreground=C["green"])
         self.queue_tree.tag_configure("err", foreground=C["red"])
         self.queue_tree.tag_configure("running", foreground=C["yellow"])
+        self.queue_tree.tag_configure("sample", foreground=C["mauve"])
 
     # ── Pore toolbar ─────────────────────────────────────────────────
 
@@ -769,24 +793,189 @@ class App(ProjectMixin, tk.Tk):
 
     def _update_run_button(self):
         if self.var_mode.get() == "batch":
-            n = len(self.queue_tree.get_children())
+            n = len(self._queue_paths())
+            ns = len(self.queue_tree.get_children())
             self.btn_run.configure(
-                text=f"Run Batch ({n} image{'s' if n != 1 else ''})"
+                text=f"Run Batch ({n} image{'s' if n != 1 else ''}, "
+                     f"{ns} sample{'s' if ns != 1 else ''})"
             )
         else:
             self.btn_run.configure(text="Run Full Pipeline")
 
+    # ── Samples ──────────────────────────────────────────────────────
+    def sample_of(self, path: str) -> str:
+        return self.sample_override.get(path) or auto_sample(path)
+
+    def _is_sample_item(self, item) -> bool:
+        return self.queue_tree.parent(item) == ""
+
+    def _sample_item(self, sample: str, create=False):
+        """Queue row of `sample` (rows are kept in natural order)."""
+        iid = self._sample_iids.get(sample)
+        if iid is not None and self.queue_tree.exists(iid):
+            return iid
+        if not create:
+            return None
+        roots = self.queue_tree.get_children()
+        keys = [natural_key(self.queue_tree.item(i, "text")) for i in roots]
+        iid = self.queue_tree.insert(
+            "", bisect.bisect(keys, natural_key(sample)), text=sample,
+            open=True, tags=("sample",),
+        )
+        self._sample_iids[sample] = iid
+        return iid
+
+    def _image_items(self) -> list:
+        return [i for s in self.queue_tree.get_children()
+                for i in self.queue_tree.get_children(s)]
+
+    def sample_images(self, sample: str) -> list[str]:
+        item = self._sample_item(sample)
+        if item is None:
+            return []
+        return [self.queue_tree.item(i, "tags")[0]
+                for i in self.queue_tree.get_children(item)]
+
+    def _insert_image_row(self, path, values, tags):
+        parent = self._sample_item(self.sample_of(path), create=True)
+        kids = self.queue_tree.get_children(parent)
+        keys = [natural_key(self.queue_tree.item(i, "text")) for i in kids]
+        return self.queue_tree.insert(
+            parent, bisect.bisect(keys, natural_key(Path(path).name)),
+            text=Path(path).name, values=values, tags=tags)
+
+    def _refresh_sample_row(self, sample: str):
+        item = self._sample_item(sample)
+        if item is None:
+            return
+        kids = self.queue_tree.get_children(item)
+        if not kids:
+            self.queue_tree.delete(item)
+            self._sample_iids.pop(sample, None)
+            return
+        statuses = [self.queue_tree.item(i, "values")[0] for i in kids]
+        done = sum(1 for st in statuses if st.startswith("Done"))
+        errs = sum(1 for st in statuses if "error" in st.lower())
+        n = len(kids)
+        status = f"{n} image{'s' if n != 1 else ''}"
+        if done or errs:
+            status = f"{done}/{n} done" + (f", {errs} err" if errs else "")
+        custom = sum(1 for i in kids
+                     if self.queue_tree.item(i, "tags")[0] in self._per_image_params)
+        filled = len([f for f in self.meta_fields
+                      if f["key"] in self.sample_meta.get(sample, {})])
+        self.queue_tree.item(item, values=(
+            status, f"{custom} custom" if custom else "",
+            f"{filled}/{len(self.meta_fields)}" if filled else "",
+        ))
+
+    def _refresh_all_sample_rows(self):
+        for item in self.queue_tree.get_children():
+            self._refresh_sample_row(self.queue_tree.item(item, "text"))
+
+    def _selected_samples(self) -> list[str]:
+        """Samples of the selected rows (sample rows or their images)."""
+        out = []
+        for item in self.queue_tree.selection():
+            s = (self.queue_tree.item(item, "text") if self._is_sample_item(item)
+                 else self.sample_of(self.queue_tree.item(item, "tags")[0]))
+            if s not in out:
+                out.append(s)
+        return out
+
+    def _selected_or_sample_images(self) -> list[str]:
+        """Selected images; a selected sample row stands for all its images."""
+        out = []
+        for item in self.queue_tree.selection():
+            if self._is_sample_item(item):
+                paths = self.sample_images(self.queue_tree.item(item, "text"))
+            else:
+                paths = [self.queue_tree.item(item, "tags")[0]]
+            out += [p for p in paths if p not in out]
+        return out
+
+    def _assign_sample(self, paths, name: str | None):
+        """Move images to sample `name` (None = back to the automatic one)."""
+        old = group_by_sample(paths, self.sample_of)
+        was = {p: smp for smp, ps in old.items() for p in ps}
+        for p in paths:
+            if not name or name == auto_sample(p):
+                self.sample_override.pop(p, None)
+            else:
+                self.sample_override[p] = name
+        new = group_by_sample(paths, self.sample_of)
+        # Metadata follows the images when they move to a sample that has
+        # none yet (e.g. renaming a sample keeps its metadata).
+        for target, moved in new.items():
+            if self.sample_meta.get(target):
+                continue
+            sources = {was[p] for p in moved}
+            metas = [self.sample_meta[s] for s in sources if self.sample_meta.get(s)]
+            if len(metas) == 1:
+                self.sample_meta[target] = dict(metas[0])
+        sel = set(paths)
+        for item in self._image_items():
+            p = self.queue_tree.item(item, "tags")[0]
+            if p in sel:
+                values = self.queue_tree.item(item, "values")
+                tags = self.queue_tree.item(item, "tags")
+                self.queue_tree.delete(item)
+                self._insert_image_row(p, values, tags)
+        for smp in set(old) | set(new):
+            self._refresh_sample_row(smp)
+        items = [i for i in map(self._queue_item_for_path, paths) if i]
+        self._syncing_selection = True
+        self.queue_tree.selection_set(items)
+        if items:
+            self.queue_tree.see(items[0])
+        self.after_idle(self._end_selection_sync)
+        self.mark_dirty()
+        self._update_run_button()
+
+    def _set_sample_selected(self):
+        paths = self._selected_or_sample_images()
+        if not paths:
+            messagebox.showinfo(APP_TITLE, "Select images (or a sample) in the "
+                                           "queue first.")
+            return
+        current = {self.sample_of(p) for p in paths}
+        name = simpledialog.askstring(
+            APP_TITLE,
+            f"Sample name for {len(paths)} image(s).\n"
+            "Images with the same sample name are analysed together.\n"
+            "Leave empty to use the name detected from the file name.",
+            initialvalue=current.pop() if len(current) == 1 else "",
+            parent=self,
+        )
+        if name is None:
+            return
+        name = " ".join(name.split())
+        self._assign_sample(paths, name or None)
+        self._log(f"{len(paths)} image(s) -> sample "
+                  f"{name or '(automatic from file name)'}")
+
+    def _auto_samples_selected(self):
+        paths = self._selected_or_sample_images() or self._queue_paths()
+        manual = [p for p in paths if p in self.sample_override]
+        if not manual:
+            messagebox.showinfo(APP_TITLE, "These images already use the sample "
+                                           "detected from their file name.")
+            return
+        if not messagebox.askyesno(
+            APP_TITLE, f"Return {len(manual)} manually assigned image(s) to the "
+                       "sample detected from their file name?"):
+            return
+        self._assign_sample(manual, None)
+
+    # ── Queue ────────────────────────────────────────────────────────
     def _queue_paths(self) -> list[str]:
-        return [
-            self.queue_tree.item(item, "tags")[0]
-            for item in self.queue_tree.get_children()
-            if self.queue_tree.item(item, "tags")
-        ]
+        """All queued images, sample by sample."""
+        return [self.queue_tree.item(i, "tags")[0] for i in self._image_items()]
 
     def _add_paths_to_queue(self, paths, log=True, check_dupes=True):
         existing = set(self._queue_paths())
         stems = {Path(q).stem.lower(): q for q in existing}
-        added, refused = 0, []
+        added, refused, touched = 0, [], set()
         for p in paths:
             p = str(Path(p))
             if p in existing:
@@ -801,17 +990,17 @@ class App(ProjectMixin, tk.Tk):
                 self._log(f"WARNING: {Path(p).name} and {other} share a file "
                           "name - their output folders collide.")
             stems[Path(p).stem.lower()] = p
-            self.queue_tree.insert(
-                "", "end", text=Path(p).name,
-                values=self._queue_values(p, "pending"), tags=(p,),
-            )
+            self._insert_image_row(p, self._queue_values(p, "pending"), (p,))
+            touched.add(self.sample_of(p))
             existing.add(p)
             added += 1
+        for smp in touched:
+            self._refresh_sample_row(smp)
         if added:
             self.mark_dirty()
             if log:
-                self._log(f"Added {added} image(s) "
-                          f"({len(self.queue_tree.get_children())} total)")
+                self._log(f"Added {added} image(s) ({len(existing)} images in "
+                          f"{len(self.queue_tree.get_children())} samples)")
         if refused:
             msg = (f"{len(refused)} image(s) were NOT added because an image with "
                    "the same file name is already in the queue. Their outputs "
@@ -842,8 +1031,17 @@ class App(ProjectMixin, tk.Tk):
         self._add_paths_to_queue(paths)
 
     def _remove_selected(self):
-        for item in self.queue_tree.selection():
-            self.queue_tree.delete(item)
+        paths = self._selected_or_sample_images()
+        if not paths:
+            return
+        gone = {self.sample_of(p) for p in paths}
+        for p in paths:
+            item = self._queue_item_for_path(p)
+            if item:
+                self.queue_tree.delete(item)
+            self.sample_override.pop(p, None)
+        for smp in gone:
+            self._refresh_sample_row(smp)
         self.mark_dirty()
         self._update_run_button()
 
@@ -853,22 +1051,20 @@ class App(ProjectMixin, tk.Tk):
         ):
             return
         self.queue_tree.delete(*self.queue_tree.get_children())
+        self._sample_iids.clear()
         self.mark_dirty()
         self._update_run_button()
 
     def _queue_item_for_path(self, path):
-        for item in self.queue_tree.get_children():
-            tags = self.queue_tree.item(item, "tags")
-            if tags and tags[0] == path:
-                return item
+        item = self._sample_item(self.sample_of(path)) if path else None
+        for i in (self.queue_tree.get_children(item) if item else ()):
+            if self.queue_tree.item(i, "tags")[0] == path:
+                return i
         return None
 
     def _queue_values(self, path, status):
         mark = "custom" if path in self._per_image_params else ""
-        n = len([f for f in self.meta_fields
-                 if f["key"] in self.metadata.get(path, {})])
-        meta = f"{n}/{len(self.meta_fields)}" if n else ""
-        return status, mark, meta
+        return status, mark, ""
 
     def _set_queue_status(self, path, status):
         item = self._queue_item_for_path(path)
@@ -876,27 +1072,24 @@ class App(ProjectMixin, tk.Tk):
             tag = "ok" if status.startswith("Done") else ("err" if "error" in status.lower() else "running")
             self.queue_tree.item(item, values=self._queue_values(path, status),
                                  tags=(path, tag))
+            self._refresh_sample_row(self.sample_of(path))
 
     def _refresh_params_marker(self, path):
         item = self._queue_item_for_path(path)
         if item:
             status = self.queue_tree.item(item, "values")[0]
             self.queue_tree.item(item, values=self._queue_values(path, status))
+            self._refresh_sample_row(self.sample_of(path))
 
     def _selected_queue_path(self) -> str | None:
-        sel = self.queue_tree.selection()
-        if not sel:
-            return None
-        tags = self.queue_tree.item(sel[0], "tags")
-        return tags[0] if tags else None
+        paths = self._selected_queue_paths()
+        return paths[0] if paths else None
 
     def _selected_queue_paths(self) -> list[str]:
-        out = []
-        for item in self.queue_tree.selection():
-            tags = self.queue_tree.item(item, "tags")
-            if tags:
-                out.append(tags[0])
-        return out
+        """Selected image rows (sample rows are not included)."""
+        return [self.queue_tree.item(i, "tags")[0]
+                for i in self.queue_tree.selection()
+                if not self._is_sample_item(i)]
 
     def _on_queue_select(self, _event):
         self._refresh_metadata_targets()
@@ -1012,10 +1205,11 @@ class App(ProjectMixin, tk.Tk):
     # Image metadata
     # ------------------------------------------------------------------
     def _metadata_targets(self) -> list[str]:
+        """Samples whose metadata the panel edits."""
         if self.var_mode.get() == "batch":
-            return self._selected_queue_paths()
+            return self._selected_samples()
         p = self.var_image.get().strip()
-        return [p] if p else []
+        return [self.sample_of(p)] if p else []
 
     def _refresh_metadata_targets(self):
         if hasattr(self, "metadata_panel"):
@@ -1027,33 +1221,65 @@ class App(ProjectMixin, tk.Tk):
         p = self.var_image.get().strip()
         return [p] if p else []
 
-    def set_metadata(self, paths, values: dict):
+    def all_samples(self) -> dict[str, list[str]]:
+        """{sample: [image paths]} of the current images."""
+        return group_by_sample(self.all_image_paths(), self.sample_of)
+
+    def set_metadata(self, samples, values: dict):
         """values: {field key: number or None (= clear)}."""
-        for p in paths:
-            d = self.metadata.setdefault(p, {})
+        for smp in samples:
+            d = self.sample_meta.setdefault(smp, {})
             for k, v in values.items():
                 if v is None:
                     d.pop(k, None)
                 else:
                     d[k] = v
             if not d:
-                del self.metadata[p]
-            self._refresh_params_marker(p)
+                del self.sample_meta[smp]
+            self._refresh_sample_row(smp)
         self.mark_dirty()
 
     def set_meta_fields(self, fields: list[dict]):
         self.meta_fields = fields
         self.metadata_panel.rebuild_fields()
-        for p in self._queue_paths():
-            self._refresh_params_marker(p)
+        self._refresh_all_sample_rows()
         self.mark_dirty()
         self._save_settings()
 
-    def _metadata_columns(self, paths) -> dict:
-        """{path: {column header: value}} for export, {} if nothing is set."""
-        if not any(self.metadata.get(p) for p in paths):
-            return {}
-        return {p: labeled(self.meta_fields, self.metadata.get(p)) for p in paths}
+    def _migrate_path_metadata(self, old: dict):
+        """Projects/settings from before samples stored metadata per image
+        path; move it to the images' samples (first value wins on conflict)."""
+        conflicts = set()
+        for path, vals in old.items():
+            if not isinstance(vals, dict):
+                continue
+            d = self.sample_meta.setdefault(self.sample_of(str(path)), {})
+            for k, v in vals.items():
+                if k in d and d[k] != v:
+                    conflicts.add(self.sample_of(str(path)))
+                d.setdefault(k, v)
+        self.sample_meta = {k: v for k, v in self.sample_meta.items() if v}
+        if conflicts:
+            self._log("WARNING: images of these samples had different metadata; "
+                      "the first image's values were kept: "
+                      + ", ".join(sorted(conflicts, key=natural_key)))
+
+    def _export_info(self, paths) -> dict:
+        """What the exports need besides the results:
+        meta    {path: {column header: value}} ({} if no metadata is set),
+        samples {path: sample name}."""
+        samples = {p: self.sample_of(p) for p in paths}
+        meta = {}
+        if any(self.sample_meta.get(smp) for smp in samples.values()):
+            meta = {p: labeled(self.meta_fields, self.sample_meta.get(smp))
+                    for p, smp in samples.items()}
+        return {"meta": meta, "samples": samples}
+
+    @staticmethod
+    def _image_metadata(info: dict, path: str) -> dict:
+        """Metadata written into one image's own detections table."""
+        return {"Sample": info["samples"].get(path, ""),
+                **info["meta"].get(path, {})}
 
     def _export_results_xlsx(self):
         paths = self._queue_paths() or list(self._results_by_path)
@@ -1073,8 +1299,9 @@ class App(ProjectMixin, tk.Tk):
         except ImportError:
             messagebox.showerror(APP_TITLE, "openpyxl required:\n  pip install openpyxl")
             return
+        info = self._export_info(paths)
         path = write_batch_xlsx(out, results, self._collect_params(), self._log,
-                                metadata=self._metadata_columns(paths))
+                                metadata=info["meta"], samples=info["samples"])
         if path:
             self._log(f"Exported {len(results)} result(s) -> {path}")
             self.var_status.set(f"Exported {Path(path).name}")
@@ -1136,7 +1363,7 @@ class App(ProjectMixin, tk.Tk):
                   dict(self._per_image_params),
                   self._queue_paths(),
                   dict(self._results_by_path),
-                  self._metadata_columns(self._queue_paths())),
+                  self._export_info(self._queue_paths())),
             daemon=True,
         )
         self._worker.start()
@@ -1254,7 +1481,7 @@ class App(ProjectMixin, tk.Tk):
     def edit_stroke(self, x0, y0, x1, y1, erase: bool):
         if not self._edit_active():
             return
-        radius = max(1, int(self.var_brush_size.get()) // 2)
+        radius = max(1, self.brush_size() // 2)
         rough = max(0, min(100, int(self.var_brush_rough.get()))) / 100.0
         paint_stroke(self._edit_mask, x0, y0, x1, y1,
                      radius, rough, erase, self._edit_rng)
@@ -1369,7 +1596,7 @@ class App(ProjectMixin, tk.Tk):
             target=self._worker_apply_manual,
             args=(eff, dataclasses.replace(res), self._edit_mask.copy(), note,
                   in_queue, self._queue_paths(), dict(self._results_by_path),
-                  self._metadata_columns(self._queue_paths() or [res.image_path]),
+                  self._export_info(self._queue_paths() or [res.image_path]),
                   self._job_tag()),
             daemon=True,
         )
@@ -1506,7 +1733,7 @@ class App(ProjectMixin, tk.Tk):
                   dict(self._per_image_params),
                   self._queue_paths() if is_batch else list(images),
                   dict(self._results_by_path),
-                  self._metadata_columns(
+                  self._export_info(
                       self._queue_paths() if is_batch else list(images))),
             daemon=True,
         )
@@ -1516,12 +1743,11 @@ class App(ProjectMixin, tk.Tk):
         if self._worker and self._worker.is_alive():
             return
         if self.var_mode.get() == "batch":
-            sel = self.queue_tree.selection()
-            items = sel or self.queue_tree.get_children()[:1]
-            if not items:
+            image_path = next(iter(self._selected_or_sample_images()
+                                   or self._queue_paths()), None)
+            if image_path is None:
                 messagebox.showinfo(APP_TITLE, "Add an image to the queue first.")
                 return
-            image_path = self.queue_tree.item(items[0], "tags")[0]
         else:
             image_path = self.var_image.get().strip()
             if not image_path or not Path(image_path).exists():
@@ -1554,7 +1780,7 @@ class App(ProjectMixin, tk.Tk):
         return engine
 
     def _worker_run(self, params, images, is_batch, overrides,
-                    queue_order, prior_results, meta_cols):
+                    queue_order, prior_results, info):
         try:
             engine = self._get_or_load_engine(params)
             n = len(images)
@@ -1577,7 +1803,7 @@ class App(ProjectMixin, tk.Tk):
                 try:
                     res = process_image(image_path, eff, engine,
                                         self._log_ts, prog, params_note=note,
-                                        metadata=meta_cols.get(image_path))
+                                        metadata=self._image_metadata(info, image_path))
                     new_results[image_path] = res
                     self._msg_queue.put(("image_done", (image_path, res)))
                 except Exception as e:
@@ -1600,7 +1826,7 @@ class App(ProjectMixin, tk.Tk):
                     self._progress_ts(100, "Writing batch_results.xlsx...")
                     xlsx_path = write_batch_xlsx(
                         params.output_dir, ordered, params, self._log_ts,
-                        metadata=meta_cols,
+                        metadata=info["meta"], samples=info["samples"],
                     )
 
             self._msg_queue.put(
@@ -1727,13 +1953,13 @@ class App(ProjectMixin, tk.Tk):
             self._msg_queue.put(("error", traceback.format_exc()))
 
     def _worker_apply_manual(self, params, res, mask, note,
-                             in_queue, queue_order, prior_results, meta_cols, tag):
+                             in_queue, queue_order, prior_results, info, tag):
         # `res` is a copy: the displayed result is never half-updated, and
         # releasing the original's arrays cannot break this worker.
         try:
             res.combined_mask = mask
             res.params_note = note
-            res.metadata = dict(meta_cols.get(res.image_path, {}))
+            res.metadata = self._image_metadata(info, res.image_path)
             if res.device in ("", "n/a"):
                 res.device = "manual"
             self._progress_ts(50, "Applying manual edits...")
@@ -1746,7 +1972,7 @@ class App(ProjectMixin, tk.Tk):
                     self._progress_ts(95, "Updating batch_results.xlsx...")
                     xlsx_path = write_batch_xlsx(
                         params.output_dir, ordered, params, self._log_ts,
-                        metadata=meta_cols,
+                        metadata=info["meta"], samples=info["samples"],
                     )
             self._progress_ts(100, "Manual edits saved")
             self._msg_queue.put(("manual_applied", (res, xlsx_path, tag)))
@@ -1917,8 +2143,10 @@ class App(ProjectMixin, tk.Tk):
         ok = [r for r in results if not r.error]
         failed = [r for r in results if r.error]
         if is_batch:
+            n_samples = len({self.sample_of(r.image_path) for r in results})
             lines = [
-                f"Batch done: {len(ok)} OK, {len(failed)} failed",
+                f"Batch done: {len(ok)} OK, {len(failed)} failed "
+                f"({n_samples} sample{'s' if n_samples != 1 else ''})",
                 f"Total defects: {sum(len(r.detections) for r in ok)}",
             ]
             if ok:
@@ -2139,6 +2367,7 @@ class App(ProjectMixin, tk.Tk):
         ms = str(data.get("max_side", "Off"))
         self.var_max_side.set(ms if ms in DOWNSCALE_CHOICES else "Off")
         self.var_brush_size.set(data.get("brush_size", 15))
+        self.var_brush_size.set(self.brush_size())
         self.var_brush_rough.set(data.get("brush_rough", 0))
         self.var_scan_sensitivity.set(data.get("scan_sensitivity", 0.35))
         self.morph_tab.apply_settings(data)
@@ -2146,9 +2375,11 @@ class App(ProjectMixin, tk.Tk):
     def _reset_workspace(self):
         """Empty queue, results, metadata and edit session (New/Open project)."""
         self.queue_tree.delete(*self.queue_tree.get_children())
+        self._sample_iids.clear()
         self._results_by_path.clear()
         self._per_image_params.clear()
-        self.metadata.clear()
+        self.sample_meta.clear()
+        self.sample_override.clear()
         self._project_masks.clear()
         self._mask_cache.clear()
         self._edit_result = None
@@ -2183,7 +2414,8 @@ class App(ProjectMixin, tk.Tk):
             "queue": self._queue_paths(),
             "per_image_params": self._per_image_params,
             "meta_fields": self.meta_fields,
-            "metadata": self.metadata,
+            "sample_metadata": self.sample_meta,
+            "sample_override": self.sample_override,
             "autosave_min": int(self.var_autosave_min.get()),
             "recent_projects": self._recent,
             "sections": {t: s.opened for t, s in self._sections.items()},
@@ -2213,9 +2445,15 @@ class App(ProjectMixin, tk.Tk):
         if isinstance(fields, list) and fields:
             self.meta_fields = fields
             self.metadata_panel.rebuild_fields()
-        meta = data.get("metadata", {})
+        override = data.get("sample_override", {})
+        if isinstance(override, dict):
+            self.sample_override = {str(k): str(v) for k, v in override.items()}
+        meta = data.get("sample_metadata")
         if isinstance(meta, dict):
-            self.metadata = {str(k): v for k, v in meta.items() if isinstance(v, dict)}
+            self.sample_meta = {str(k): v for k, v in meta.items()
+                                if isinstance(v, dict)}
+        elif isinstance(data.get("metadata"), dict):
+            self._migrate_path_metadata(data["metadata"])
         for p in data.get("queue", []):
             if Path(p).exists():
                 self._add_paths_to_queue([p], log=False, check_dupes=False)
