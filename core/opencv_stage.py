@@ -14,10 +14,14 @@ def find_dark_candidate_boxes(
     bg_kernel_size: int,
     padding: int,
     min_dark_strength: int,
+    kept_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """CLAHE -> blackhat -> Otsu -> connected components.
 
     Returns (boxes float32 [N,4], binary_mask uint8, blackhat uint8).
+    binary_mask is the whole thresholded mask; with kept_only=True it holds
+    only the components that passed the area / darkness filters (the ones
+    that got a box).
     """
     gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
@@ -42,6 +46,7 @@ def find_dark_candidate_boxes(
     h, w = image_rgb.shape[:2]
 
     boxes = []
+    kept_ids = []
     for lid in range(1, num_labels):
         x = stats[lid, cv2.CC_STAT_LEFT]
         y = stats[lid, cv2.CC_STAT_TOP]
@@ -59,6 +64,10 @@ def find_dark_candidate_boxes(
         x2 = min(w - 1, x + bw + padding)
         y2 = min(h - 1, y + bh + padding)
         boxes.append([x1, y1, x2, y2])
+        kept_ids.append(lid)
+
+    if kept_only:
+        mask = np.where(np.isin(labels, kept_ids), 255, 0).astype(np.uint8)
 
     return np.array(boxes, dtype=np.float32), mask, blackhat
 
@@ -69,6 +78,7 @@ def detect_candidates_scaled(
     scale: float,
     area_mult: float = 1.0,
     dark_mult: float = 1.0,
+    kept_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Run detection at the given processing scale.
 
@@ -82,6 +92,7 @@ def detect_candidates_scaled(
         bg_kernel_size=max(3, int(round(params.bg_kernel_size * scale))),
         padding=max(0, int(round(params.padding * scale))),
         min_dark_strength=max(0, int(round(params.min_dark_strength * dark_mult))),
+        kept_only=kept_only,
     )
 
 
@@ -135,10 +146,15 @@ def compute_near_miss_mask(
         pw, ph = int(round(w * scale)), int(round(h * scale))
         proc_rgb = cv2.resize(image_rgb, (pw, ph), interpolation=cv2.INTER_AREA)
 
+    # Compare the regions each run KEEPS: the raw thresholded mask is the
+    # same for both (the thresholds only filter its components), so
+    # comparing raw masks always gave an empty result.
     _, sensitive_mask, _ = detect_candidates_scaled(
-        proc_rgb, params, scale, area_mult=area_mult, dark_mult=dark_mult
+        proc_rgb, params, scale, area_mult=area_mult, dark_mult=dark_mult,
+        kept_only=True,
     )
-    _, standard_mask, _ = detect_candidates_scaled(proc_rgb, params, scale)
+    _, standard_mask, _ = detect_candidates_scaled(proc_rgb, params, scale,
+                                                   kept_only=True)
 
     near_miss = cv2.bitwise_and(sensitive_mask, cv2.bitwise_not(standard_mask))
 

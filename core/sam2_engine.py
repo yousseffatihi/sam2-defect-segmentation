@@ -9,6 +9,33 @@ import numpy as np
 from .constants import MODEL_PRESETS
 from .device import resolve_device
 
+# A point-prompt mask larger than this share of the image is the background
+# around the pore, not a defect.
+MAX_POINT_MASK_FRACTION = 0.10
+# Below this SAM2 score the chosen point mask is reported for checking.
+LOW_POINT_SCORE = 0.1
+
+
+def _pick_point_mask(masks, scores, point) -> int | None:
+    """Index of the mask to use for one positive point, or None.
+
+    Masks covering more than MAX_POINT_MASK_FRACTION of the image are
+    dropped; of the rest, those containing the clicked pixel come first,
+    then the highest SAM2 score wins."""
+    h, w = masks.shape[-2:]
+    limit = MAX_POINT_MASK_FRACTION * h * w
+    px = min(max(int(round(point[0])), 0), w - 1)
+    py = min(max(int(round(point[1])), 0), h - 1)
+    best, best_key = None, None
+    for i in range(len(masks)):
+        area = int((masks[i] > 0).sum())
+        if area == 0 or area > limit:
+            continue
+        key = (bool(masks[i][py, px] > 0), float(scores[i]))
+        if best_key is None or key > best_key:
+            best, best_key = i, key
+    return best
+
 
 class Sam2Engine:
     """Holds the SAM2 predictor and manages device fallback."""
@@ -116,13 +143,19 @@ class Sam2Engine:
 
     def predict_points(self, image_rgb, pos_points, neg_points,
                        progress, pct_from=10, pct_to=90):
-        """Predict one mask per positive point. Returns (merged uint8 0/255 mask, scores)."""
+        """Predict one mask per positive point. Returns (merged uint8 0/255 mask, scores).
+
+        A single point is ambiguous: SAM2 often ranks "everything around the
+        pore" (the whole background) highest.  So all three candidate masks
+        are requested and the best plausible one is used - see _pick_point_mask.
+        Points without a plausible mask add nothing and are logged."""
         import torch
 
         def _run():
             self.predictor.set_image(image_rgb)
             merged = np.zeros(image_rgb.shape[:2], dtype=np.uint8)
             scores_out = []
+            skipped = []
             n = len(pos_points)
             neg = list(neg_points)
             with torch.inference_mode(), self._autocast_ctx():
@@ -131,12 +164,24 @@ class Sam2Engine:
                     labels = np.array([1] + [0] * len(neg), dtype=np.int32)
                     masks, scores, _ = self.predictor.predict(
                         point_coords=coords, point_labels=labels,
-                        multimask_output=False,
+                        multimask_output=True,
                     )
-                    merged[masks[0] > 0] = 255
-                    scores_out.append(float(scores[0]))
+                    best = _pick_point_mask(masks, scores, p)
+                    if best is None:
+                        skipped.append(p)
+                    else:
+                        merged[masks[best] > 0] = 255
+                        scores_out.append(float(scores[best]))
+                        if scores[best] < LOW_POINT_SCORE:
+                            self.log(f"Point ({p[0]:.0f}, {p[1]:.0f}): low SAM2 "
+                                     f"confidence ({float(scores[best]):.3f}) - "
+                                     "check that mask before applying.")
                     pct = pct_from + int((pct_to - pct_from) * (i + 1) / n)
                     progress(pct, f"SAM2 point {i + 1}/{n} ({self.device_key})")
+            for x, y in skipped:
+                self.log(f"Point ({x:.0f}, {y:.0f}): SAM2 found no pore-sized "
+                         "mask (only background) - nothing added. Click more "
+                         "precisely inside the pore or use the Brush.")
             return merged, scores_out
 
         try:
