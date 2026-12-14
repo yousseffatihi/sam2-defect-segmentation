@@ -1,2 +1,19 @@
 __pycache__/
 *.pyc
+
+# Data must never be committed: micrographs, results, models, projects.
+*.tif
+*.tiff
+*.jpg
+*.jpeg
+*.bmp
+*.xlsx
+*.xlsm
+*.csv
+*.npy
+*.pt
+*.pth
+*.sam2proj
+# PNGs are allowed only for the documentation screenshots.
+*.png
+!docs/images/*.png

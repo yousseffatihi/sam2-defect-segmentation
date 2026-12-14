@@ -41,6 +41,11 @@ See the **[User Guide](docs/USER_GUIDE.md)** for installation, a walkthrough
 of every feature with screenshots, the output-file reference and keyboard
 shortcuts.
 
+## Contributors
+
+* [@yousseffatihi](https://github.com/yousseffatihi) — Youssef Fatihi
+* [@mzniber](https://github.com/mzniber) — Mohammed Zniber
+
 ## Project layout
 
 | Path | Content |
