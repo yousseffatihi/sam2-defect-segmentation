@@ -137,7 +137,8 @@ class EditCanvas(ImageCanvas):
         super().__init__(master)
         self.app = app
         self.mask: np.ndarray | None = None
-        self.near_miss_mask: np.ndarray | None = None  # yellow overlay
+        self._near_miss_mask: np.ndarray | None = None  # outlined regions
+        self._nm_outlines: list = []    # [(contour Nx2, bbox x0,y0,x1,y1)]
         self._last_paint: tuple | None = None
         self._roi_start: tuple | None = None           # (sx, sy, ix, iy) for scan_roi
         self._cursor_id: int | None = None
@@ -152,6 +153,26 @@ class EditCanvas(ImageCanvas):
         self.canvas.bind("<Leave>", self._on_mouse_leave)
 
     # ---- content ----
+    @property
+    def near_miss_mask(self) -> np.ndarray | None:
+        return self._near_miss_mask
+
+    @near_miss_mask.setter
+    def near_miss_mask(self, mask: np.ndarray | None):
+        """Near-miss regions are drawn as outlines; their contours are
+        extracted once here, not on every redraw."""
+        self._near_miss_mask = mask
+        self._nm_outlines = []
+        if mask is None or not mask.any():
+            return
+        contours, _ = cv2.findContours((mask > 0).astype(np.uint8),
+                                       cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in contours:
+            pts = c.reshape(-1, 2).astype(np.float32)
+            x0, y0 = pts.min(axis=0)
+            x1, y1 = pts.max(axis=0)
+            self._nm_outlines.append((pts, (x0, y0, x1, y1)))
+
     def set_content(self, base_rgb: np.ndarray, mask: np.ndarray):
         self.mask = mask
         self.near_miss_mask = None
@@ -296,18 +317,6 @@ class EditCanvas(ImageCanvas):
 
         crop = self._image_np[y0:y1, x0:x1].copy()
 
-        # Near-miss overlay (yellow tint)
-        if self.near_miss_mask is not None:
-            nm_crop = self.near_miss_mask[y0:y1, x0:x1] > 0
-            if nm_crop.any():
-                yellow = np.zeros_like(crop)
-                yellow[:, :, 0] = 245
-                yellow[:, :, 1] = 200
-                yellow[:, :, 2] = 0
-                crop[nm_crop] = (
-                    0.55 * crop[nm_crop] + 0.45 * yellow[nm_crop]
-                ).astype(np.uint8)
-
         # Defect mask (red tint)
         if self.mask is not None:
             m_crop = self.mask[y0:y1, x0:x1] > 0
@@ -330,7 +339,31 @@ class EditCanvas(ImageCanvas):
             self._offset[1] + y0 * self._zoom,
             anchor="nw", image=self._photo,
         )
+        self._draw_near_miss_outlines(cw, ch)
         self._draw_point_markers()
+
+    # Near-miss outlines: bright cyan over a dark halo, visible on yellow,
+    # orange and red images alike (a colour tint was not).
+    _NM_COLOR = "#00e5ff"
+    _NM_MIN_RING = 7          # px: regions smaller on screen get a ring
+
+    def _draw_near_miss_outlines(self, cw, ch):
+        z, (ox, oy) = self._zoom, self._offset
+        for pts, (bx0, by0, bx1, by1) in self._nm_outlines:
+            sx0, sy0 = ox + bx0 * z, oy + by0 * z
+            sx1, sy1 = ox + bx1 * z, oy + by1 * z
+            if sx1 < -10 or sy1 < -10 or sx0 > cw + 10 or sy0 > ch + 10:
+                continue                      # off screen
+            if max(sx1 - sx0, sy1 - sy0) < 2 * self._NM_MIN_RING or len(pts) < 3:
+                cx, cy, r = (sx0 + sx1) / 2, (sy0 + sy1) / 2, self._NM_MIN_RING
+                for width, color in ((4, C["crust"]), (2, self._NM_COLOR)):
+                    self.canvas.create_oval(cx - r, cy - r, cx + r, cy + r,
+                                            outline=color, width=width)
+                continue
+            flat = (pts * z + (ox, oy)).ravel().tolist()
+            for width, color in ((4, C["crust"]), (2, self._NM_COLOR)):
+                self.canvas.create_polygon(*flat, outline=color, fill="",
+                                           width=width)
 
     def _draw_point_markers(self):
         pos, neg = self.app.edit_points()

@@ -1299,7 +1299,7 @@ class App(ProjectMixin, tk.Tk):
         self._log("Mask reset to last saved state.")
 
     def _show_near_misses(self):
-        """Compute and overlay marginal candidates in yellow on the Overlay tab."""
+        """Compute and outline marginal candidates (cyan) on the Overlay tab."""
         if not self._edit_active():
             messagebox.showinfo(APP_TITLE, "Run the pipeline first.")
             return
@@ -1831,7 +1831,7 @@ class App(ProjectMixin, tk.Tk):
                         self.canvas_overlay.near_miss_mask = nm_mask
                         self.canvas_overlay._redraw()
                         self._log(
-                            "Near-miss overlay shown in yellow. "
+                            "Near-misses outlined in cyan. "
                             "These regions passed a more sensitive scan - "
                             "use Brush or Scan ROI to include them."
                         )

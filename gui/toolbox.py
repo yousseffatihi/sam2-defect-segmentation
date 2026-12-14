@@ -146,7 +146,7 @@ class OptionsBar(ttk.Frame):
         b = ttk.Button(right, text="Near-Misses", style="WarnBar.TButton",
                        command=app._show_near_misses)
         b.pack(side="left")
-        Tooltip(b, "Show marginal candidates in yellow")
+        Tooltip(b, "Outline marginal candidates (cyan)")
         b = ttk.Button(right, text="Undo", style="Bar.TButton",
                        command=app._edit_undo)
         b.pack(side="left", padx=(4, 0))

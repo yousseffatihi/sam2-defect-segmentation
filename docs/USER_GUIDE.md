@@ -299,7 +299,7 @@ The **options bar** above the viewer changes with the tool:
 
 The buttons on the right are always available:
 
-* **Near-Misses** — shows, in a yellow tint, regions that a *more sensitive*
+* **Near-Misses** — outlines in cyan the regions that a *more sensitive*
   detection would have found but the current run did not. Use them as a guide
   for the Brush, Points or Scan ROI tools.
 * **Undo** (`Ctrl+Z`) — undoes the last mask change (up to 16 steps).
@@ -311,9 +311,13 @@ The buttons on the right are always available:
 
 ### Example workflow
 
-1. Zoom in on an area of interest (mouse wheel, middle-drag to pan). Small,
-   faint pores that were not detected have no red tint. *Near-Misses* can
-   point them out for you.
+1. Click **Near-Misses**: small or faint pores that the current thresholds
+   rejected are outlined in cyan (tiny ones get a ring so they stay visible
+   at any zoom).
+
+   ![Near-misses outlined in cyan](images/near-misses.png)
+
+   Then zoom in on an area of interest (mouse wheel, middle-drag to pan).
 
    ![Overlay zoomed in](images/overlay-zoomed.png)
 
